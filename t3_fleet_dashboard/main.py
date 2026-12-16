@@ -336,7 +336,14 @@ class HostState:
         self.last_sample_at: int | None = None
         self.last_meta_at: int | None = None
         self.sample: dict[str, Any] | None = None
-        self.meta: dict[str, Any] = {"threads": [], "subagents": [], "provider_sessions": [], "error": None}
+        self.meta: dict[str, Any] = {
+            "threads": [],
+            "subagents": [],
+            "provider_sessions": [],
+            "provider_limits": [],
+            "token_usage": {},
+            "error": None,
+        }
         self.threads: list[dict[str, Any]] = []
         self.recent_subagents: list[dict[str, Any]] = []
         self.summary: dict[str, Any] = {"active_threads": 0, "active_subagents": 0, "active_agents": 0}
@@ -381,6 +388,8 @@ class HostState:
                 "threads": msg.get("threads") or [],
                 "subagents": msg.get("subagents") or [],
                 "provider_sessions": msg.get("provider_sessions") or [],
+                "provider_limits": msg.get("provider_limits") or [],
+                "token_usage": msg.get("token_usage") or {},
                 "error": msg.get("error"),
             }
             self.last_meta_at = msg.get("ts") or now_ms()
@@ -413,6 +422,8 @@ class HostState:
             "threads": self.threads,
             "recent_subagents": self.recent_subagents,
             "summary": self.summary,
+            "provider_limits": self.meta.get("provider_limits") or [],
+            "token_usage": self.meta.get("token_usage") or {},
         }
         if include_history:
             data["history"] = list(self.history)

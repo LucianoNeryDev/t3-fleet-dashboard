@@ -5,7 +5,7 @@ import json
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -54,6 +54,82 @@ def elapsed(a):
         )
     except (ValueError, KeyError, TypeError):
         return "—"
+
+
+def tokens(n):
+    if n is None:
+        return "—"
+    value = float(n)
+    unit = ""
+    for next_unit in ("K", "M", "B", "T"):
+        if abs(value) < 999.5:
+            break
+        value /= 1000
+        unit = next_unit
+    if not unit:
+        return f"{value:.0f}"
+    return f"{value:.1f}{unit}" if abs(value) < 100 else f"{value:.0f}{unit}"
+
+
+def money(n):
+    if n is None:
+        return "—"
+    value = float(n)
+    if value == 0:
+        return "$0"
+    if abs(value) < 0.01:
+        return f"${value:.4f}"
+    return f"${value:,.2f}"
+
+
+def parse_time(value):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+    except (ValueError, TypeError):
+        return None
+
+
+def ago_text(value):
+    parsed = parse_time(value)
+    if parsed is None:
+        return "—"
+    seconds = max(0, int((datetime.now(UTC) - parsed).total_seconds()))
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86400}d ago"
+
+
+def reset_text(value):
+    parsed = parse_time(value)
+    if parsed is None:
+        return "no reset time"
+    seconds = int((parsed - datetime.now(UTC)).total_seconds())
+    if seconds <= 0:
+        return "resetting now"
+    if seconds < 3600:
+        return f"in {max(1, seconds // 60)}m"
+    if seconds < 86400:
+        return f"in {seconds // 3600}h {(seconds % 3600) // 60:02d}m"
+    return f"in {seconds // 86400}d {(seconds % 86400) // 3600}h"
+
+
+def rounded_rect(cr, x, y, w, h, r):
+    r = max(0.0, min(r, w / 2, h / 2))
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -1.5708, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+    cr.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+    cr.arc(x + r, y + r, r, 3.1416, 4.7124)
+    cr.close_path()
 
 
 def box(*children, vertical=False, gap=8, pad=0, **kwargs):
@@ -159,10 +235,14 @@ class Table(Gtk.Grid):
                 cells = []
                 for j, title in enumerate(self.headings):
                     cell = (
-                        flex() if title in ("Command", "Owner", "Mount", "Interface", "Device", "Sensor") else label()
+                        flex()
+                        if title in ("Command", "Owner", "Mount", "Interface", "Device", "Sensor", "Provider")
+                        else label()
                     )
                     if title in ("Command", "Owner"):
                         cell.set_size_request(190 if title == "Command" else 115, -1)
+                    elif title == "Provider":
+                        cell.set_size_request(105, -1)
                     self.attach(cell, j, i + 1, 1, 1)
                     cells.append(cell)
                 self.cells.append(cells)
@@ -209,6 +289,154 @@ class Chart:
                 y = h - 2 - (h - 4) * (point.get(key) or 0) / peak
                 cr.line_to(x, y)
             cr.stroke()
+
+
+class LimitBar(Gtk.DrawingArea):
+    def __init__(self):
+        super().__init__(content_height=8, hexpand=True)
+        self.ratio = 0.0
+        self.color = (0.32, 0.88, 0.78)
+        self.set_draw_func(self.draw)
+        self.update_property([Gtk.AccessibleProperty.LABEL], ["Limit usage"])
+
+    def update(self, percent, status):
+        value = max(0.0, min(100.0, float(percent or 0)))
+        self.ratio = value / 100.0
+        self.color = {
+            "rejected": (0.95, 0.40, 0.40),
+            "warning": (1.0, 0.69, 0.34),
+        }.get(status, (0.32, 0.88, 0.78))
+        self.update_property([Gtk.AccessibleProperty.LABEL], [f"{value:.0f}% used"])
+        self.queue_draw()
+
+    def draw(self, area, cr, w, h):
+        cr.set_source_rgba(1, 1, 1, 0.13)
+        rounded_rect(cr, 0, 0, w, h, h / 2)
+        cr.fill()
+        if self.ratio > 0:
+            width = min(w, max(h, w * self.ratio))
+            cr.set_source_rgb(*self.color)
+            rounded_rect(cr, 0, 0, width, h, h / 2)
+            cr.fill()
+
+
+class LimitWindowRow:
+    def __init__(self):
+        self.name = flex("", "caption")
+        self.value = label("", "caption")
+        self.reset = label("", "caption")
+        self.bar = LimitBar()
+        self.widget = box(box(self.name, self.value, self.reset, gap=8), self.bar, vertical=True, gap=3)
+
+    def update(self, window):
+        name = str(window.get("label") or window.get("id") or "Limit")
+        percent = window.get("used_percent")
+        status = window.get("status") or "ok"
+        value = f"{percent:.0f}% used" if percent is not None else "—"
+        reset = reset_text(window.get("resets_at"))
+        put(self.name, name)
+        put(self.value, value)
+        put(self.reset, f"resets {reset}")
+        self.value.set_css_classes(
+            ["caption"] + (["error"] if status == "rejected" else ["warning"] if status == "warning" else [])
+        )
+        bar_value = percent if percent is not None else (100 if status == "rejected" else 0)
+        self.bar.update(bar_value, status)
+        description = f"{name}: {value}, {reset}"
+        self.widget.update_property([Gtk.AccessibleProperty.LABEL], [description])
+        self.widget.set_tooltip_text(description)
+
+
+class ProviderLimitRow:
+    def __init__(self):
+        self.title = flex("", "heading")
+        self.plan = label("", "caption")
+        self.status = label("", "caption")
+        self.meta = flex("", "caption")
+        self.windows = Rows(LimitWindowRow, "")
+        self.error = label("", "warning", wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
+        self.widget = card(box(self.title, self.plan, self.status, gap=8), self.meta, self.windows, self.error)
+
+    def update(self, entry):
+        put(self.title, str(entry.get("label") or entry.get("provider") or "Provider"))
+        plan = str(entry.get("plan") or "")
+        put(self.plan, plan)
+        self.plan.set_visible(bool(plan))
+        windows = entry.get("windows") or []
+        statuses = {window.get("status") for window in windows}
+        if not windows and entry.get("error"):
+            status_text, css = "UNAVAILABLE", "warning"
+        elif "rejected" in statuses:
+            status_text, css = "LIMIT REACHED", "error"
+        elif "warning" in statuses:
+            status_text, css = "WARNING", "warning"
+        else:
+            status_text, css = "OK", "success"
+        put(self.status, status_text)
+        self.status.set_css_classes(["caption", css])
+        bits = [f"observed {ago_text(entry.get('updated_at'))}"]
+        if entry.get("source"):
+            bits.append(str(entry["source"]))
+        put(self.meta, "  ·  ".join(bits))
+        self.windows.update(windows)
+        self.windows.set_visible(bool(windows))
+        error = str(entry.get("error") or "")
+        put(self.error, error)
+        self.error.set_visible(bool(error))
+        named(self.widget, f"{entry.get('label') or 'Provider'} limit: {status_text}")
+
+
+class UsagePanel(Gtk.Box):
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.limits = Rows(ProviderLimitRow, "No provider limit data observed yet")
+        self.append(box(label("Provider limits", "title-4"), self.limits, vertical=True, gap=8))
+        self.token_title = label("Token usage", "heading")
+        self.token_info = flex("", "caption")
+        self.token_totals = label("", "heading", wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
+        self.token_table = Table(["Provider", "Today", "Range", "Cost (range)", "Cache read", "Output"])
+        self.append(card(box(self.token_title, self.token_info, gap=4), self.token_totals, self.token_table))
+
+    def update(self, host):
+        self.limits.update(host.get("provider_limits") or [])
+        usage = host.get("token_usage") or {}
+        if not usage.get("available"):
+            put(self.token_info, str(usage.get("error") or "No T3 usage summary available"))
+            self.token_totals.set_visible(False)
+            self.token_table.set_visible(False)
+            return
+        since = usage.get("since_day") or "?"
+        until = usage.get("until_day") or "?"
+        zone = usage.get("timezone") or "local"
+        updated = usage.get("updated_at")
+        put(self.token_info, f"{since} → {until}  ·  {zone}  ·  T3 usage cache updated {ago_text(updated)}")
+        totals = usage.get("totals") or {}
+        today_totals = totals.get("today") or {}
+        range_totals = totals.get("range") or {}
+        days = usage.get("days") or 0
+        put(
+            self.token_totals,
+            f"Today  {tokens(today_totals.get('total_tokens'))} tokens  ·  {money(today_totals.get('cost_usd'))}"
+            f"        {days}d total  {tokens(range_totals.get('total_tokens'))} tokens"
+            f"  ·  {money(range_totals.get('cost_usd'))}",
+        )
+        self.token_totals.set_visible(True)
+        self.token_table.set_visible(True)
+        rows = []
+        for provider in usage.get("providers") or []:
+            day = provider.get("today") or {}
+            provider_range = provider.get("range") or {}
+            rows.append(
+                (
+                    provider.get("label") or provider.get("provider") or "—",
+                    tokens(day.get("total_tokens")),
+                    tokens(provider_range.get("total_tokens")),
+                    money(provider_range.get("cost_usd")),
+                    tokens(provider_range.get("cached_input_tokens")),
+                    tokens(provider_range.get("output_tokens")),
+                )
+            )
+        self.token_table.update(rows)
 
 
 class Overview(Gtk.Box):
@@ -403,6 +631,7 @@ class Window(Adw.ApplicationWindow):
         self.tabs = Gtk.Stack(vexpand=True, hexpand=True)
         self.overview = Overview()
         self.local = Rows(AgentRow, "No active threads or recent subagents")
+        self.usage = UsagePanel()
         self.process_search = named(
             Gtk.SearchEntry(placeholder_text="Search PID, command, category or owner"), "Search processes"
         )
@@ -413,6 +642,7 @@ class Window(Adw.ApplicationWindow):
         self.tabs.add_titled(
             box(self.process_search, self.count, scroll(self.table, True), vertical=True), "processes", "Processes"
         )
+        self.tabs.add_titled(scroll(self.usage, True), "usage", "Usage")
         self.title_label = flex("Select a host", "title-3")
         self.notice = label(wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
         self.notice.add_css_class("warning")
@@ -461,8 +691,8 @@ class Window(Adw.ApplicationWindow):
                 if entry.get_mapped():
                     entry.set_text("")
         elif mods & Gdk.ModifierType.CONTROL_MASK:
-            if Gdk.KEY_1 <= key <= Gdk.KEY_3:
-                self.tabs.set_visible_child_name(("overview", "agents", "processes")[key - Gdk.KEY_1])
+            if Gdk.KEY_1 <= key <= Gdk.KEY_4:
+                self.tabs.set_visible_child_name(("overview", "agents", "processes", "usage")[key - Gdk.KEY_1])
             elif key == Gdk.KEY_r:
                 self.refresh()
             elif key == Gdk.KEY_f:
@@ -590,6 +820,8 @@ class Window(Adw.ApplicationWindow):
             self.overview.update(host)
         elif page == "agents":
             self.local.update(list(agents(host, True, grouped=True)))
+        elif page == "usage":
+            self.usage.update(host)
         else:
             q = self.process_search.get_text().casefold()
             rows = [

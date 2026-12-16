@@ -180,6 +180,31 @@ def test_snapshot_detail_projection():
     assert "history" not in b
 
 
+def test_snapshot_includes_provider_limits_and_token_usage():
+    app = create_app({"hosts": [{"id": "a", "label": "A"}]})
+    host = app.state.manager.hosts[0]
+    limits = [{"id": "codex:codex:codex:codex", "provider": "codex", "label": "Codex", "windows": []}]
+    usage = {"available": True, "providers": [], "totals": {"today": {}, "range": {}}}
+    host.handle_message(
+        {
+            "type": "meta",
+            "threads": [],
+            "subagents": [],
+            "provider_sessions": [],
+            "provider_limits": limits,
+            "token_usage": usage,
+            "error": None,
+        }
+    )
+    snap = app.state.manager.snapshot()["hosts"][0]
+    assert snap["provider_limits"] == limits
+    assert snap["token_usage"] == usage
+    # Absent meta still yields conservative empty defaults for older collectors.
+    fresh = create_app({"hosts": [{"id": "b"}]}).state.manager.snapshot()["hosts"][0]
+    assert fresh["provider_limits"] == []
+    assert fresh["token_usage"] == {}
+
+
 def test_default_config_is_single_local_host(tmp_path, monkeypatch):
     from t3_fleet_dashboard.main import load_config
 
