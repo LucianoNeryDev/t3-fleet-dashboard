@@ -7,3 +7,19 @@
 # logs left behind while reviewing a change. Remove this rule in a repo that
 # needs to track those artifacts.
 .playwright-mcp/
+
+# Python bytecode and local tooling
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+
+# Personal host configuration (copy config.example.json to config.json locally)
+config.json
+config.local.json
+*.egg-info/
+.coverage
+htmlcov/
