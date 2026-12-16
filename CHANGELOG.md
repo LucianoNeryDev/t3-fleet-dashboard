@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Native **Usage** tab (`Ctrl+4`) with provider usage limits and token usage
+  from T3's read-only caches/logs: Claude and Codex limit windows with reset
+  countdowns and warning/limit-reached states, configured HTTP quota sources
+  (e.g. OpenCode Go), and T3 token usage/cost totals by provider for today and
+  the cached range.
+- Collector meta messages now carry `provider_limits` and `token_usage`; host
+  snapshots expose both fields to the API and GTK window.
+- Unit tests for log parsing, HTTP quota sources, token aggregation, expired
+  window pruning and the Usage UI smoke test.
+
 ## [0.1.0] - 2026-12-16
 
 First public open-source release.
