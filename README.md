@@ -10,6 +10,9 @@ threads, subagents and processes.
 > endorsed by T3 Code or its maintainers**. “T3 Code” is used only to describe
 > compatibility.
 
+- Canonical repository: <https://git.lucianonery.dev/LucianoNeryDev/t3-fleet-dashboard>
+- Public mirrors: <https://github.com/LucianoNeryDev/t3-fleet-dashboard> · <https://codeberg.org/LucianoNeryDev/t3-fleet-dashboard>
+
 ![Fleet overview](docs/screenshots/overview.png)
 
 ## Features

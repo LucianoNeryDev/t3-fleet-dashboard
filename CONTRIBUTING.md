@@ -8,9 +8,11 @@ read-only Linux companion for T3 Code.
 The canonical repository and issue tracker live on the maintainer's Forgejo:
 
 - https://git.lucianonery.dev/LucianoNeryDev/t3-fleet-dashboard
+- Mirror: https://github.com/LucianoNeryDev/t3-fleet-dashboard
+- Mirror: https://codeberg.org/LucianoNeryDev/t3-fleet-dashboard
 
-Public mirrors may exist on GitHub and Codeberg. Issues and pull requests are
-preferred on the canonical Forgejo repository; mirror PRs are handled there.
+Issues and pull requests are preferred on the canonical Forgejo repository;
+mirror PRs are handled there.
 
 ## Development setup
 
