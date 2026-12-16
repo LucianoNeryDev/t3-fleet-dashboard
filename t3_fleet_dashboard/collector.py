@@ -21,6 +21,8 @@ import socket
 import sqlite3
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -86,6 +88,862 @@ def _read_bytes(path: str | Path) -> bytes:
         return Path(path).read_bytes()
     except OSError:
         return b""
+
+
+# ---------- Provider limits and token usage (T3 read-only caches and logs) ----------
+
+PROVIDER_LABELS = {
+    "claude": "Claude",
+    "codex": "Codex",
+    "opencode": "OpenCode",
+    "antigravity": "Antigravity",
+    "grok": "Grok",
+    "gemini": "Gemini",
+    "cursor": "Cursor",
+    "kiro": "Kiro",
+    "strix": "Strix",
+    "muse": "Muse",
+    "pi": "Pi",
+}
+CANONICAL_INSTANCES = {
+    "claude",
+    "claudeAgent",
+    "claudeApi",
+    "codex",
+    "opencode",
+    "antigravity",
+    "grok",
+    "grok-acp",
+}
+PROVIDER_LOG_MAX_AGE_S = 30 * 24 * 3600
+HTTP_SOURCE_TTL_S = 45.0
+HTTP_SOURCE_TIMEOUT_S = 2.0
+HTTP_SOURCE_MAX_BYTES = 1024 * 1024
+CLAUDE_WINDOW_LABELS = {
+    "five_hour": "5h",
+    "seven_day": "Weekly",
+    "seven_day_opus": "Weekly · Opus",
+    "seven_day_sonnet": "Weekly · Sonnet",
+    "seven_day_oauth_apps": "Weekly · OAuth apps",
+    "seven_day_claude_code": "Weekly · Claude Code",
+}
+
+
+def _num(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_dt(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        stamp = float(value)
+        if stamp > 1e11:
+            stamp /= 1000.0
+        try:
+            return datetime.fromtimestamp(stamp, UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+        except ValueError:
+            return None
+    return None
+
+
+def _normalize_ts(value: Any) -> str | None:
+    dt = _parse_dt(value)
+    if dt is None:
+        return None
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _ts_epoch(value: Any) -> float:
+    dt = _parse_dt(value)
+    return dt.timestamp() if dt is not None else 0.0
+
+
+def _epoch_to_iso(value: Any) -> str | None:
+    return _normalize_ts(value)
+
+
+def _provider_key(value: Any) -> str:
+    v = str(value or "").lower()
+    if "claude" in v:
+        return "claude"
+    if "codex" in v:
+        return "codex"
+    if "opencode" in v:
+        return "opencode"
+    if "antigravity" in v:
+        return "antigravity"
+    if "grok" in v:
+        return "grok"
+    if "gemini" in v:
+        return "gemini"
+    if "cursor" in v:
+        return "cursor"
+    if "kiro" in v:
+        return "kiro"
+    if "strix" in v:
+        return "strix"
+    if "muse" in v:
+        return "muse"
+    if v == "pi" or v.startswith("pi-"):
+        return "pi"
+    return v or "unknown"
+
+
+def _provider_label(provider: str, instance: str, settings_providers: dict[str, Any]) -> str:
+    info = settings_providers.get(instance) if isinstance(settings_providers, dict) else None
+    name = info.get("displayName") if isinstance(info, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        name = PROVIDER_LABELS.get(provider, provider.replace("_", " ").title() if provider else "Provider")
+        if instance and instance not in CANONICAL_INSTANCES and _provider_key(instance) == provider:
+            name = f"{name} ({instance})"
+    return name.strip()
+
+
+def _window_label(minutes: float | None, fallback: str = "Limit") -> str:
+    if minutes is None or minutes <= 0:
+        return fallback
+    mins = int(round(minutes))
+    if mins % 10080 == 0:
+        weeks = mins // 10080
+        return "Weekly" if weeks == 1 else f"{weeks}w"
+    if mins % 1440 == 0:
+        days = mins // 1440
+        return "Daily" if days == 1 else f"{days}d"
+    if mins % 60 == 0:
+        return f"{mins // 60}h"
+    return f"{mins}m"
+
+
+def _window_kind(minutes: float | None, slot: str = "") -> str:
+    if minutes is not None and minutes > 0:
+        if minutes <= 1440:
+            return "session"
+        if minutes >= 10080:
+            return "weekly"
+        return "window"
+    return "weekly" if slot == "secondary" else "session"
+
+
+def _claude_window_label(window_id: str) -> str:
+    if window_id in CLAUDE_WINDOW_LABELS:
+        return CLAUDE_WINDOW_LABELS[window_id]
+    match = re.match(r"^(\d+)_(hour|day|week)$", window_id)
+    if match:
+        count, unit = match.groups()
+        suffix = {"hour": "h", "day": "d", "week": "w"}[unit]
+        return f"{count}{suffix}"
+    return window_id.replace("_", " ").title()
+
+
+def _plan_label(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.islower():
+        return " ".join(part.capitalize() for part in re.split(r"[_-]", text))
+    return text
+
+
+def _limit_status(raw_status: Any, used_percent: float | None) -> str:
+    raw = str(raw_status or "").lower()
+    pct = used_percent if used_percent is not None else 0.0
+    if raw in ("rejected", "exhausted", "blocked", "hard_limit", "limit_reached") or pct >= 100.0:
+        return "rejected"
+    if raw in ("allowed_warning", "warning") or pct >= 80.0:
+        return "warning"
+    return "ok"
+
+
+def _session_instance(value: Any) -> str | None:
+    match = re.search(r"provider-instance:([^:]+)", str(value or ""))
+    return match.group(1) if match else None
+
+
+def _iter_rate_limit_infos(obj: Any) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    stack = [obj]
+    seen = 0
+    while stack and seen < 4000:
+        cur = stack.pop()
+        seen += 1
+        if isinstance(cur, dict):
+            info = cur.get("rate_limit_info")
+            if isinstance(info, dict) and any(
+                key in info for key in ("unifiedWindows", "rateLimitType", "rateLimitId", "resetsAt", "status")
+            ):
+                found.append(info)
+            for value in cur.values():
+                if isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(cur, list):
+            stack.extend(value for value in cur if isinstance(value, (dict, list)))
+    return found
+
+
+def _claude_window(window_id: str, window: dict[str, Any], info: dict[str, Any]) -> dict[str, Any] | None:
+    raw_status = str(window.get("status") or info.get("status") or "")
+    raw_util = _num(window.get("utilization"))
+    pct = None
+    if raw_util is not None:
+        pct = round(max(0.0, min(100.0, raw_util * 100.0)), 1)
+    if raw_status.lower() == "rejected":
+        pct = 100.0
+    if pct is None and not raw_status:
+        return None
+    resets = window.get("resetsAt")
+    if resets is None:
+        resets = info.get("resetsAt")
+    return {
+        "id": window_id,
+        "label": _claude_window_label(window_id),
+        "kind": "weekly" if ("seven_day" in window_id or "week" in window_id) else "session",
+        "used_percent": pct,
+        "resets_at": _epoch_to_iso(resets),
+        "status": _limit_status(raw_status, pct),
+    }
+
+
+def _parse_claude_rate_limits(data: dict[str, Any], ts: str) -> list[dict[str, Any]]:
+    infos = _iter_rate_limit_infos(data)
+    if not infos:
+        return []
+    instance = _session_instance(data.get("providerSessionId")) or str(data.get("provider") or "claudeAgent")
+    provider = _provider_key(instance)
+    if provider == "unknown":
+        provider = _provider_key(data.get("provider") or "claude")
+    out: list[dict[str, Any]] = []
+    for info in infos:
+        windows: dict[str, dict[str, Any]] = {}
+        unified = info.get("unifiedWindows")
+        if isinstance(unified, dict) and unified:
+            for window_id, window in unified.items():
+                if not isinstance(window, dict):
+                    continue
+                parsed = _claude_window(str(window_id), window, info)
+                if parsed is not None:
+                    windows[str(window_id)] = parsed
+        if not windows:
+            window_id = str(info.get("rateLimitType") or info.get("rateLimitId") or "limit")
+            parsed = _claude_window(window_id, info, info)
+            if parsed is not None:
+                windows[window_id] = parsed
+        if windows:
+            out.append(
+                {
+                    "ts": ts,
+                    "provider": provider,
+                    "instance": instance,
+                    "limit_id": "claude",
+                    "source": "claude",
+                    "plan": None,
+                    "credits": None,
+                    "label_override": None,
+                    "windows": windows,
+                    "error": None,
+                }
+            )
+    return out
+
+
+def _codex_credits(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    return {
+        "has_credits": bool(value.get("hasCredits")),
+        "unlimited": bool(value.get("unlimited")),
+        "balance": value.get("balance"),
+    }
+
+
+def _codex_limit_objects(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    params = payload.get("params")
+    if not isinstance(params, dict):
+        return []
+    candidates: list[dict[str, Any]] = []
+
+    def add_limits(raw: Any) -> None:
+        if not isinstance(raw, dict):
+            return
+        if "primary" in raw or "secondary" in raw:
+            candidates.append(raw)
+            return
+        for value in raw.values():
+            if isinstance(value, dict) and ("primary" in value or "secondary" in value):
+                candidates.append(value)
+
+    add_limits(params.get("rateLimits"))
+    by_id = params.get("rateLimitsByLimitId")
+    if isinstance(by_id, dict):
+        for value in by_id.values():
+            if isinstance(value, dict) and ("primary" in value or "secondary" in value):
+                candidates.append(value)
+    return candidates
+
+
+def _parse_codex_rate_limits(data: dict[str, Any], ts: str) -> list[dict[str, Any]]:
+    event = data.get("event")
+    payload = event.get("payload") if isinstance(event, dict) else None
+    if not isinstance(payload, dict):
+        return []
+    limits = _codex_limit_objects(payload)
+    if not limits:
+        return []
+    instance = _session_instance(data.get("providerSessionId")) or str(data.get("provider") or "codex") or "codex"
+    provider = _provider_key(instance)
+    if provider == "unknown":
+        provider = _provider_key(data.get("provider") or "codex")
+    out: list[dict[str, Any]] = []
+    for limit in limits:
+        limit_id = str(limit.get("limitId") or limit.get("id") or "codex")
+        label_override = limit.get("limitName") if isinstance(limit.get("limitName"), str) else None
+        plan = _plan_label(limit.get("planType"))
+        credits = _codex_credits(limit.get("credits"))
+        reached = str(limit.get("rateLimitReachedType") or "").lower()
+        windows: dict[str, dict[str, Any]] = {}
+        for slot in ("primary", "secondary"):
+            window = limit.get(slot)
+            if not isinstance(window, dict):
+                continue
+            used = _num(window.get("usedPercent"))
+            minutes = _num(window.get("windowDurationMins"))
+            is_rejected = bool(reached) and reached in (slot, limit_id.lower(), "reached", "limit_reached")
+            raw_status = "rejected" if is_rejected else None
+            if used is None and is_rejected:
+                used = 100.0
+            pct = None if used is None else round(max(0.0, min(100.0, used)), 1)
+            if pct is None:
+                continue
+            windows[slot] = {
+                "id": slot,
+                "label": _window_label(minutes, slot.title()),
+                "kind": _window_kind(minutes, slot),
+                "used_percent": pct,
+                "resets_at": _epoch_to_iso(window.get("resetsAt")),
+                "status": _limit_status(raw_status, pct),
+            }
+        if windows:
+            out.append(
+                {
+                    "ts": ts,
+                    "provider": provider,
+                    "instance": instance,
+                    "limit_id": limit_id,
+                    "source": "codex",
+                    "plan": plan,
+                    "credits": credits,
+                    "label_override": label_override,
+                    "windows": windows,
+                    "error": None,
+                }
+            )
+    return out
+
+
+def parse_provider_log_line(line: str) -> list[dict[str, Any]]:
+    """Extract provider limit observations from one T3 provider event log line."""
+    if "NTIVE: " not in line or not any(
+        hint in line for hint in ("rateLimit", "rate_limit", "usage_limit", "unifiedWindows", "rateLimits")
+    ):
+        return []
+    match = re.match(r"^\[([^\]]+)\]", line)
+    line_ts = _normalize_ts(match.group(1) if match else None)
+    try:
+        data = json.loads(line.split("NTIVE: ", 1)[1])
+    except (ValueError, IndexError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    ts = line_ts or _normalize_ts(data.get("written_at")) or _normalize_ts(time.time())
+    if ts is None:
+        return []
+    provider_raw = str(data.get("provider") or "").lower()
+    samples: list[dict[str, Any]] = []
+    if provider_raw == "codex" or "account/rateLimits" in line:
+        samples.extend(_parse_codex_rate_limits(data, ts))
+    if provider_raw != "codex" and "rate_limit_info" in line:
+        samples.extend(_parse_claude_rate_limits(data, ts))
+    return samples
+
+
+def parse_http_quota_accounts(
+    source_id: str, config: dict[str, Any], payload: dict[str, Any], ts: str
+) -> list[dict[str, Any]]:
+    """Convert a T3 HTTP usage-limit source response into limit samples."""
+    accounts = payload.get("accounts") if isinstance(payload, dict) else None
+    if not isinstance(accounts, list):
+        raise ValueError("missing accounts")
+    samples: list[dict[str, Any]] = []
+    source_label = str(config.get("label") or source_id)
+    for account in accounts:
+        if not isinstance(account, dict):
+            continue
+        provider_instance = str(account.get("providerInstanceId") or account.get("id") or "unknown")
+        provider = _provider_key(provider_instance)
+        label = str(account.get("label") or source_label)
+        account_id = str(account.get("id") or provider_instance)
+        windows: dict[str, dict[str, Any]] = {}
+        for window in account.get("windows") or []:
+            if not isinstance(window, dict):
+                continue
+            window_id = str(window.get("id") or window.get("label") or "window")
+            label_text = str(window.get("label") or window_id)
+            if label and label_text.startswith(label + " · "):
+                label_text = label_text[len(label) + 3 :]
+            pct_raw = _num(window.get("usedPercent"))
+            pct = None if pct_raw is None else round(max(0.0, min(100.0, pct_raw)), 1)
+            if pct is None:
+                continue
+            windows[window_id] = {
+                "id": window_id,
+                "label": label_text,
+                "kind": str(window.get("kind") or "window"),
+                "used_percent": pct,
+                "resets_at": _normalize_ts(window.get("resetsAt")),
+                "status": _limit_status(None, pct),
+            }
+        if windows:
+            samples.append(
+                {
+                    "ts": ts,
+                    "provider": provider,
+                    "instance": account_id,
+                    "limit_id": "source",
+                    "source": "http",
+                    "source_id": source_id,
+                    "plan": None,
+                    "credits": None,
+                    "label_override": label,
+                    "windows": windows,
+                    "error": None,
+                }
+            )
+    return samples
+
+
+def merge_provider_limits(
+    samples: list[dict[str, Any]],
+    settings_providers: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Keep the latest active window observations per provider instance."""
+    settings_providers = settings_providers if isinstance(settings_providers, dict) else {}
+    now_epoch = time.time() if now is None else float(now)
+    groups: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    ordered = sorted(samples, key=lambda sample: _ts_epoch(sample.get("ts")))
+    for sample in ordered:
+        source = str(sample.get("source") or "unknown")
+        provider = str(sample.get("provider") or "unknown")
+        instance = str(sample.get("instance") or provider)
+        limit_id = str(sample.get("limit_id") or "limit")
+        key = (source, provider, instance, limit_id)
+        ts = sample.get("ts") or _epoch_to_iso(now_epoch)
+        ts_e = _ts_epoch(ts) or now_epoch
+        group = groups.setdefault(
+            key,
+            {
+                "source": source,
+                "provider": provider,
+                "instance": instance,
+                "limit_id": limit_id,
+                "ts": ts,
+                "ts_epoch": ts_e,
+                "plan": None,
+                "credits": None,
+                "label_override": None,
+                "error": None,
+                "windows": {},
+            },
+        )
+        if ts_e >= group["ts_epoch"]:
+            group["ts"] = ts
+            group["ts_epoch"] = ts_e
+            if sample.get("plan"):
+                group["plan"] = sample["plan"]
+            if sample.get("credits") is not None:
+                group["credits"] = sample["credits"]
+            if sample.get("label_override"):
+                group["label_override"] = sample["label_override"]
+            group["error"] = sample.get("error")
+        for window_id, window in (sample.get("windows") or {}).items():
+            old = group["windows"].get(window_id)
+            if old is None or ts_e >= old.get("_ts", 0.0):
+                group["windows"][window_id] = {**window, "_ts": ts_e}
+
+    kind_order = {"session": 0, "weekly": 1, "monthly": 2, "window": 3}
+    entries: list[dict[str, Any]] = []
+    for group in groups.values():
+        windows: list[dict[str, Any]] = []
+        for window in group["windows"].values():
+            resets_at = window.get("resets_at")
+            if resets_at and _ts_epoch(resets_at) and _ts_epoch(resets_at) <= now_epoch:
+                continue
+            if window.get("used_percent") is None and window.get("status") != "rejected":
+                continue
+            windows.append(
+                {
+                    "id": window.get("id"),
+                    "label": window.get("label"),
+                    "kind": window.get("kind") or "window",
+                    "used_percent": window.get("used_percent"),
+                    "resets_at": resets_at,
+                    "status": window.get("status") or "ok",
+                }
+            )
+        windows.sort(
+            key=lambda window: (
+                kind_order.get(window.get("kind"), 3),
+                _ts_epoch(window.get("resets_at")),
+                str(window.get("label") or ""),
+            )
+        )
+        error = group.get("error")
+        if not windows and not error:
+            continue
+        label = group["label_override"] or _provider_label(group["provider"], group["instance"], settings_providers)
+        if group["limit_id"] not in ("claude", "codex", "source") and not group["label_override"]:
+            label = f"{label} · {group['limit_id']}"
+        entries.append(
+            {
+                "id": ":".join((group["source"], group["provider"], group["instance"], group["limit_id"])),
+                "provider": group["provider"],
+                "label": label,
+                "instance": group["instance"],
+                "plan": group["plan"],
+                "source": group["source"],
+                "updated_at": group["ts"],
+                "windows": windows,
+                "credits": group["credits"],
+                "error": error,
+            }
+        )
+
+    def sort_key(entry: dict[str, Any]) -> tuple[int, str, str]:
+        statuses = {window.get("status") for window in entry.get("windows") or []}
+        rank = 0 if "rejected" in statuses else 1 if "warning" in statuses else 2
+        return (rank, str(entry.get("label") or "").casefold(), str(entry.get("instance") or ""))
+
+    entries.sort(key=sort_key)
+    return entries
+
+
+def _http_error_text(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code} from usage-limit source"
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            return "usage-limit source timed out"
+        return "usage-limit source unreachable"
+    if isinstance(exc, TimeoutError):
+        return "usage-limit source timed out"
+    if isinstance(exc, ValueError):
+        return "usage-limit source returned invalid data"
+    return "usage-limit source could not be read"
+
+
+class ProviderLimitsCollector:
+    """Incrementally reads T3 provider logs and configured HTTP quota sources."""
+
+    def __init__(
+        self,
+        logs_dir: str | Path,
+        settings_path: str | Path,
+        http_ttl: float = HTTP_SOURCE_TTL_S,
+        http_timeout: float = HTTP_SOURCE_TIMEOUT_S,
+    ) -> None:
+        self.logs_dir = Path(logs_dir)
+        self.settings_path = Path(settings_path)
+        self.http_ttl = http_ttl
+        self.http_timeout = http_timeout
+        self._log_offsets: dict[str, dict[str, Any]] = {}
+        self._samples: list[dict[str, Any]] = []
+        self._http_cache: dict[str, dict[str, Any]] = {}
+
+    def scan_logs(self, now_epoch: float) -> None:
+        if not self.logs_dir.is_dir():
+            return
+        for path in sorted(self.logs_dir.glob("events*.log")):
+            key = str(path)
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            prev = self._log_offsets.get(key)
+            if prev and prev.get("ino") == st.st_ino and prev.get("size") == st.st_size:
+                continue
+            if not prev and now_epoch - st.st_mtime > PROVIDER_LOG_MAX_AGE_S:
+                continue
+            if prev and prev.get("ino") == st.st_ino and st.st_size >= prev.get("offset", 0):
+                start = int(prev.get("offset", 0))
+            else:
+                start = 0
+            try:
+                with path.open("rb") as fh:
+                    fh.seek(start)
+                    chunk = fh.read()
+            except OSError:
+                continue
+            last_nl = chunk.rfind(b"\n")
+            consumed = last_nl + 1 if last_nl >= 0 else 0
+            for raw_line in chunk[:consumed].splitlines():
+                self._samples.extend(parse_provider_log_line(raw_line.decode("utf-8", "replace")))
+            self._log_offsets[key] = {
+                "ino": st.st_ino,
+                "size": st.st_size,
+                "offset": start + consumed,
+            }
+        if len(self._samples) > 4000:
+            self._samples.sort(key=lambda sample: _ts_epoch(sample.get("ts")))
+            self._samples = self._samples[-2000:]
+
+    def _read_settings(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}, {}
+        if not isinstance(data, dict):
+            return {}, {}
+        providers = data.get("providerInstances")
+        sources = data.get("usageLimitSources")
+        return (
+            providers if isinstance(providers, dict) else {},
+            sources if isinstance(sources, dict) else {},
+        )
+
+    def _fetch_http_source(self, source_id: str, config: dict[str, Any], ts: str) -> list[dict[str, Any]]:
+        url = config.get("url")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")) or any(c.isspace() for c in url):
+            raise ValueError("invalid URL")
+        headers = {"Accept": "application/json"}
+        management_key = config.get("managementKey")
+        if isinstance(management_key, str) and management_key.strip() and not management_key.startswith("secret"):
+            headers["Authorization"] = f"Bearer {management_key.strip()}"
+        request = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(request, timeout=self.http_timeout) as response:
+            body = response.read(HTTP_SOURCE_MAX_BYTES + 1)
+        if len(body) > HTTP_SOURCE_MAX_BYTES:
+            raise ValueError("response too large")
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            raise ValueError("invalid JSON") from None
+        return parse_http_quota_accounts(source_id, config, payload, ts)
+
+    def http_limit_samples(self, now_epoch: float, now_iso: str) -> list[dict[str, Any]]:
+        _providers, sources = self._read_settings()
+        out: list[dict[str, Any]] = []
+        for source_id, config in sources.items():
+            if not isinstance(config, dict) or not config.get("enabled", True) or config.get("kind") != "http":
+                continue
+            cached = self._http_cache.get(source_id)
+            if cached is None or now_epoch - float(cached.get("at", 0.0)) >= self.http_ttl:
+                try:
+                    samples = self._fetch_http_source(str(source_id), config, now_iso)
+                    cached = {"at": now_epoch, "samples": samples, "error": None}
+                except Exception as exc:
+                    previous = cached.get("samples", []) if cached else []
+                    cached = {"at": now_epoch, "samples": previous, "error": _http_error_text(exc)}
+                self._http_cache[str(source_id)] = cached
+            samples = cached.get("samples") or []
+            error = cached.get("error")
+            if samples:
+                for sample in samples:
+                    copy = dict(sample)
+                    copy["error"] = error
+                    out.append(copy)
+            elif error:
+                out.append(
+                    {
+                        "ts": now_iso,
+                        "provider": "unknown",
+                        "instance": str(source_id),
+                        "limit_id": "source",
+                        "source": "http",
+                        "plan": None,
+                        "credits": None,
+                        "label_override": str(config.get("label") or source_id),
+                        "windows": {},
+                        "error": error,
+                    }
+                )
+        return out
+
+    def collect(self, now: float | None = None) -> list[dict[str, Any]]:
+        now_epoch = time.time() if now is None else float(now)
+        now_iso = _epoch_to_iso(now_epoch) or ""
+        self.scan_logs(now_epoch)
+        providers, _sources = self._read_settings()
+        http_samples = self.http_limit_samples(now_epoch, now_iso)
+        return merge_provider_limits(self._samples + http_samples, providers, now_epoch)
+
+
+def _empty_token_totals() -> dict[str, Any]:
+    return {
+        "total_tokens": 0,
+        "uncached_input_tokens": 0,
+        "cached_input_tokens": 0,
+        "cache_creation_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "cost_usd": 0.0,
+        "records": 0,
+        "unpriced_records": 0,
+    }
+
+
+def _empty_token_usage(error: str) -> dict[str, Any]:
+    return {
+        "available": False,
+        "error": error,
+        "updated_at": None,
+        "since_day": None,
+        "until_day": None,
+        "today_day": None,
+        "timezone": None,
+        "days": 0,
+        "totals": {"today": _empty_token_totals(), "range": _empty_token_totals()},
+        "providers": [],
+    }
+
+
+def _add_token_bucket(acc: dict[str, Any], bucket: dict[str, Any]) -> None:
+    totals = bucket.get("totals") if isinstance(bucket.get("totals"), dict) else {}
+    uncached = int(totals.get("uncachedInputTokens") or 0)
+    cached = int(totals.get("cachedInputTokens") or 0)
+    cache_creation = int(totals.get("cacheCreationTokens") or 0)
+    output = int(totals.get("outputTokens") or 0)
+    reasoning = int(totals.get("reasoningTokens") or 0)
+    acc["uncached_input_tokens"] += uncached
+    acc["cached_input_tokens"] += cached
+    acc["cache_creation_tokens"] += cache_creation
+    acc["output_tokens"] += output
+    acc["reasoning_tokens"] += reasoning
+    # T3's usage summary counts the three input pools plus output; reasoning is tracked separately.
+    acc["total_tokens"] += uncached + cached + cache_creation + output
+    acc["cost_usd"] += float(bucket.get("costUsd") or 0.0)
+    acc["records"] += int(bucket.get("records") or 0)
+    acc["unpriced_records"] += int(bucket.get("unpricedRecords") or 0)
+
+
+def _finish_token_totals(acc: dict[str, Any]) -> dict[str, Any]:
+    out = dict(acc)
+    out["cost_usd"] = round(float(out.get("cost_usd") or 0.0), 6)
+    return out
+
+
+def read_token_usage(usage_path: str | Path) -> dict[str, Any]:
+    """Read T3's usage summary cache and aggregate token usage by provider."""
+    path = Path(usage_path)
+    if not path.exists():
+        return _empty_token_usage("T3 usage summary cache not found")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return _empty_token_usage("T3 usage summary cache could not be read")
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return _empty_token_usage("T3 usage summary cache has no entries")
+    candidates: list[tuple[tuple[str, str, int], dict[str, Any]]] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        summary = item.get("summary")
+        if not isinstance(summary, dict) or not isinstance(summary.get("buckets"), list):
+            continue
+        score = (
+            str(summary.get("untilDay") or ""),
+            str(summary.get("readAt") or ""),
+            len(summary.get("buckets") or []),
+        )
+        candidates.append((score, summary))
+    if not candidates:
+        return _empty_token_usage("T3 usage summary cache has no valid summary")
+    summary = max(candidates, key=lambda pair: pair[0])[1]
+    buckets = [bucket for bucket in summary.get("buckets") or [] if isinstance(bucket, dict)]
+    until_day = summary.get("untilDay") or max((str(b.get("day")) for b in buckets if b.get("day")), default=None)
+    since_day = summary.get("sinceDay") or min((str(b.get("day")) for b in buckets if b.get("day")), default=None)
+    today_day = until_day
+    days = 0
+    if since_day and until_day:
+        try:
+            days = (
+                datetime.fromisoformat(str(until_day)).date() - datetime.fromisoformat(str(since_day)).date()
+            ).days + 1
+        except ValueError:
+            days = len({str(b.get("day")) for b in buckets if b.get("day")})
+
+    total_today = _empty_token_totals()
+    total_range = _empty_token_totals()
+    provider_map: dict[str, dict[str, Any]] = {}
+    for bucket in buckets:
+        provider = _provider_key(bucket.get("provider") or "unknown")
+        model = str(bucket.get("model") or "unknown")
+        entry = provider_map.get(provider)
+        if entry is None:
+            entry = {
+                "provider": provider,
+                "label": PROVIDER_LABELS.get(provider, provider.replace("_", " ").title()),
+                "today": _empty_token_totals(),
+                "range": _empty_token_totals(),
+                "models": {},
+            }
+            provider_map[provider] = entry
+        _add_token_bucket(entry["range"], bucket)
+        _add_token_bucket(total_range, bucket)
+        if today_day and bucket.get("day") == today_day:
+            _add_token_bucket(entry["today"], bucket)
+            _add_token_bucket(total_today, bucket)
+        model_entry = entry["models"].setdefault(model, {"model": model, "total_tokens": 0, "cost_usd": 0.0})
+        model_totals = bucket.get("totals") if isinstance(bucket.get("totals"), dict) else {}
+        model_entry["total_tokens"] += (
+            int(model_totals.get("uncachedInputTokens") or 0)
+            + int(model_totals.get("cachedInputTokens") or 0)
+            + int(model_totals.get("cacheCreationTokens") or 0)
+            + int(model_totals.get("outputTokens") or 0)
+        )
+        model_entry["cost_usd"] += float(bucket.get("costUsd") or 0.0)
+
+    providers: list[dict[str, Any]] = []
+    for entry in provider_map.values():
+        models = [
+            {"model": m["model"], "total_tokens": m["total_tokens"], "cost_usd": round(m["cost_usd"], 6)}
+            for m in entry["models"].values()
+        ]
+        models.sort(key=lambda item: (-item["total_tokens"], item["model"]))
+        providers.append(
+            {
+                "provider": entry["provider"],
+                "label": entry["label"],
+                "today": _finish_token_totals(entry["today"]),
+                "range": _finish_token_totals(entry["range"]),
+                "models": models,
+            }
+        )
+    providers.sort(key=lambda item: (-item["range"]["total_tokens"], item["label"].casefold()))
+    return {
+        "available": True,
+        "error": None,
+        "updated_at": summary.get("readAt"),
+        "since_day": since_day,
+        "until_day": until_day,
+        "today_day": today_day,
+        "timezone": summary.get("timeZone"),
+        "days": days,
+        "totals": {
+            "today": _finish_token_totals(total_today),
+            "range": _finish_token_totals(total_range),
+        },
+        "providers": providers,
+    }
 
 
 def meminfo() -> dict[str, int]:
@@ -392,6 +1250,13 @@ class Collector:
         self.prev_net: dict[str, dict[str, int]] = {}
         self.prev_proc: dict[str, tuple[int, int, int]] = {}
         self.process_count = 0
+        userdata_dir = self.t3_db.parent
+        self.settings_path = userdata_dir / "settings.json"
+        self.usage_cache_path = userdata_dir / "usage-summary-cache-v1.json"
+        self.limits_collector = ProviderLimitsCollector(
+            userdata_dir / "logs" / "provider",
+            self.settings_path,
+        )
 
     def _t3_version(self) -> str | None:
         runtime = Path.home() / ".t3" / "userdata" / "server-runtime.json"
@@ -718,8 +1583,15 @@ class Collector:
             "threads": [],
             "subagents": [],
             "provider_sessions": [],
+            "provider_limits": [],
+            "token_usage": _empty_token_usage("T3 usage summary cache not found"),
             "error": None,
         }
+        try:
+            meta["provider_limits"] = self.limits_collector.collect()
+        except Exception:
+            meta["provider_limits"] = []
+        meta["token_usage"] = read_token_usage(self.usage_cache_path)
         if not self.t3_db.exists():
             meta["error"] = f"T3 state DB not found: {self.t3_db}"
             return meta
@@ -946,6 +1818,8 @@ def main() -> None:
                                 "threads": [],
                                 "subagents": [],
                                 "provider_sessions": [],
+                                "provider_limits": [],
+                                "token_usage": _empty_token_usage(str(exc)),
                                 "error": str(exc),
                             }
                         )

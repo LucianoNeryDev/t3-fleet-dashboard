@@ -27,8 +27,12 @@ threads, subagents and processes.
   provider/model, status, elapsed time, CPU/RAM/disk I/O, process attribution
   and a toggle for recently finished subagents.
 - **Host detail tabs** — Overview (live charts, filesystems, network interfaces,
-  host signals, device I/O, temperatures), Agents and Processes (searchable,
-  capped at 100 rows).
+  host signals, device I/O, temperatures), Agents, Processes (searchable,
+  capped at 100 rows) and Usage.
+- **Provider limits & token usage** — the Usage tab shows active Claude, Codex
+  and configured HTTP usage-limit windows (used %, reset countdown, warning /
+  limit-reached state) and T3's token/cost summary by provider for today and
+  the cached range (uncached input, cache read/write, output, reasoning).
 - **Read-only** — no process signals, kills, T3 state writes or remote command
   execution.
 - **Local-first** — backend binds `127.0.0.1`, no telemetry, no cloud service.
@@ -37,7 +41,7 @@ threads, subagents and processes.
 
 ```text
 T3 Code machine (local or SSH)
-  └─ collector.py — stdlib-only, reads /proc, statvfs and T3 state (read-only)
+  └─ collector.py — stdlib-only, reads /proc, statvfs, T3 state, logs and usage cache (read-only)
              │ JSON lines over stdin/SSH
              ▼
 Dashboard host
@@ -185,9 +189,12 @@ cp config.example.json ~/.config/t3-fleet-dashboard/config.json
 
 - Select a host in the left sidebar, or switch to **Fleet agents** to search
   and filter all hosts.
-- `Ctrl+1` / `Ctrl+2` / `Ctrl+3` — Overview / Agents / Processes.
+- `Ctrl+1` / `Ctrl+2` / `Ctrl+3` / `Ctrl+4` — Overview / Agents / Processes / Usage.
 - `Ctrl+F` — focus process search on Processes, otherwise fleet search.
 - `Esc` — clear search; `Ctrl+R` — refresh now; `F11` — fullscreen.
+- **Usage** shows active provider limits with reset countdowns (rejected windows
+  first, then warnings), and T3's token usage and estimated cost for today and
+  the cached range. Limited windows are omitted once their reset time passes.
 
 | Agents & subagents | Processes |
 | --- | --- |
@@ -205,6 +212,21 @@ cp config.example.json ~/.config/t3-fleet-dashboard/config.json
   network telemetry still works, and the UI shows a schema warning instead of
   failing. The SQLite queries are isolated in `collector.py` so a future T3
   HTTP/RPC adapter can be added without touching the GTK frontend.
+- Provider limits are read-only observations from T3's own artifacts: Claude
+  `rate_limit_event` entries and Codex `account/rateLimits/updated` entries in
+  `~/.t3/userdata/logs/provider/events*.log`, plus any enabled HTTP
+  `usageLimitSources` in `~/.t3/userdata/settings.json` (queried with a short
+  timeout and 45-second cache; the management key never leaves the host).
+  Windows whose reset time has passed are dropped, and a provider with no
+  recent observation simply shows no card. These are **last observed** values,
+  not live probes; T3 updates them when a provider runs.
+- Token usage and estimated costs come from T3's
+  `~/.t3/userdata/usage-summary-cache-v1.json` summary. Totals count uncached
+  input, cache read, cache write and output tokens (reasoning tokens are shown
+  separately); provider/model pricing and freshness are T3's. If the cache is
+  missing or stale, the Usage tab reports that instead of inventing numbers.
+- The collector fails soft on all of these files: unknown or partial data yields
+  an empty Usage panel or an explanatory card, never a broken telemetry stream.
 - Support for other T3 versions is best-effort until verified; please include
   your T3 version in bug reports.
 
@@ -220,6 +242,9 @@ cp config.example.json ~/.config/t3-fleet-dashboard/config.json
   provider-native subagents are marked **shared process** rather than claiming
   isolated numbers. Unmatched resources show `—`.
 - Recently finished subagents are shown from the last 24 hours.
+- Provider limits are only as fresh as T3's last provider event or quota-source
+  poll; the dashboard never calls provider APIs itself. A rejected window stays
+  marked until its reset time passes, even if T3 has not emitted a newer sample.
 - **Not a security boundary**: the local API and window expose process command
   lines and paths. Keep them on a trusted machine and do not expose the backend
   to untrusted networks.
