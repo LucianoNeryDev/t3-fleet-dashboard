@@ -1,0 +1,12 @@
+{
+  "poll_interval_s": 1.0,
+  "meta_interval_s": 2.0,
+  "history_points": 900,
+  "hosts": [
+    {
+      "id": "local",
+      "label": "local",
+      "kind": "local"
+    }
+  ]
+}

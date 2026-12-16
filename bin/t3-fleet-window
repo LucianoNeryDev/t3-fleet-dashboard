@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+self=$(readlink -f "$0")
+here=$(dirname "$self")
+
+if [ -n "${T3_FLEET_HOME:-}" ] && [ -f "$T3_FLEET_HOME/t3_fleet_dashboard/gtk_app.py" ]; then
+    app="$T3_FLEET_HOME"
+elif [ -f "$here/../t3_fleet_dashboard/gtk_app.py" ]; then
+    app=$(readlink -f "$here/..")
+elif [ -f "$here/../share/t3-fleet-dashboard/t3_fleet_dashboard/gtk_app.py" ]; then
+    app=$(readlink -f "$here/../share/t3-fleet-dashboard")
+elif [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/t3-fleet-dashboard/t3_fleet_dashboard/gtk_app.py" ]; then
+    app="${XDG_DATA_HOME:-$HOME/.local/share}/t3-fleet-dashboard"
+else
+    echo "t3-fleet-window: cannot find t3_fleet_dashboard/gtk_app.py" >&2
+    echo "Run from the repository or install with ./install.sh" >&2
+    exit 1
+fi
+
+export T3_FLEET_HOME="$app"
+exec /usr/bin/python3 "$app/t3_fleet_dashboard/gtk_app.py" "$@"

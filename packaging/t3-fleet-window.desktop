@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=T3 Fleet
+GenericName=System Monitor
+Comment=Unofficial native monitor for T3 Code hosts, agents and processes
+Exec=t3-fleet-window
+Icon=dev.lucianonery.T3Fleet
+Terminal=false
+Categories=System;Monitor;
+StartupWMClass=dev.lucianonery.T3Fleet

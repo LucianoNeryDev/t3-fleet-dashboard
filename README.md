@@ -1,0 +1,243 @@
+# T3 Fleet Dashboard
+
+**Unofficial native GTK4 fleet monitor for T3 Code hosts, agents and resources.**
+
+A small, local, read-only Linux desktop app that shows what is running across
+your T3 Code machines: CPU, memory, disks, disk I/O, network throughput,
+threads, subagents and processes.
+
+> This is an independent community project and is **not affiliated with or
+> endorsed by T3 Code or its maintainers**. “T3 Code” is used only to describe
+> compatibility.
+
+![Fleet overview](docs/screenshots/overview.png)
+
+## Features
+
+- **Native Linux window** — GTK 4 + libadwaita with Cairo charts; no browser,
+  webview, Electron or Tauri.
+- **Fleet overview** — hosts online, active agents, fleet CPU, memory, network
+  RX/TX and root-disk free.
+- **Hosts sidebar** — per-host status, CPU, RAM free, disk free, disk I/O,
+  network RX/TX, load average, PSI pressure and active agent count.
+- **Fleet agents** — running threads and subagents across every host with
+  provider/model, status, elapsed time, CPU/RAM/disk I/O, process attribution
+  and a toggle for recently finished subagents.
+- **Host detail tabs** — Overview (live charts, filesystems, network interfaces,
+  host signals, device I/O, temperatures), Agents and Processes (searchable,
+  capped at 100 rows).
+- **Read-only** — no process signals, kills, T3 state writes or remote command
+  execution.
+- **Local-first** — backend binds `127.0.0.1`, no telemetry, no cloud service.
+
+## Architecture
+
+```text
+T3 Code machine (local or SSH)
+  └─ collector.py — stdlib-only, reads /proc, statvfs and T3 state (read-only)
+             │ JSON lines over stdin/SSH
+             ▼
+Dashboard host
+  └─ FastAPI backend 127.0.0.1:8787 — JSON /api/snapshot
+             │ polling (~1s)
+             ▼
+     GTK 4 + libadwaita window (Cairo charts)
+```
+
+One collector process runs per configured host:
+
+- `kind: "local"` runs `collector.py` as a local subprocess.
+- `kind: "ssh"` streams `collector.py` over `ssh -p PORT USER@HOST` via stdin.
+  No package install is needed on remote hosts, only Python 3.11+ and a working
+  SSH login.
+
+The backend aggregates snapshots, attributes provider processes to T3
+threads/subagents, keeps a 15-minute in-memory history and serves the compact
+snapshot API. The GTK window polls it off the main thread and updates widgets in
+place; it requests only the selected host’s history/processes where possible.
+
+## Requirements
+
+- Linux with `/proc` and Python 3.11+ for collectors and backend.
+- `uv` for the Python backend, tests and service.
+- System Python 3 with PyGObject + Cairo, **GTK 4.8+** and **libadwaita 1.2+**
+  for the native window.
+- `xvfb-run` only for the headless window smoke test.
+
+### System packages
+
+Debian / Ubuntu:
+
+```sh
+sudo apt install python3 python3-venv python3-gi python3-gi-cairo \
+  gir1.2-gtk-4.0 gir1.2-adw-1 xvfb
+```
+
+Fedora:
+
+```sh
+sudo dnf install python3 python3-pip python3-gobject gtk4 libadwaita \
+  cairo-gobject xorg-x11-server-Xvfb
+```
+
+Arch Linux:
+
+```sh
+sudo pacman -S python python-gobject gtk4 libadwaita cairo xorg-server-xvfb
+```
+
+Install `uv` from <https://docs.astral.sh/uv/> if it is not already present.
+
+The GTK window intentionally uses `/usr/bin/python3` (system PyGObject); the
+`uv` virtual environment is only for the backend and tests.
+
+## Install
+
+User-local install into `~/.local`:
+
+```sh
+git clone https://git.lucianonery.dev/LucianoNeryDev/t3-fleet-dashboard.git
+cd t3-fleet-dashboard
+./install.sh
+```
+
+This installs:
+
+- `~/.local/share/t3-fleet-dashboard/` — application files,
+- `~/.local/bin/t3-fleet-window` — native window launcher,
+- `~/.local/share/applications/dev.lucianonery.T3Fleet.desktop` and icon,
+- with `--service`: a `systemd --user` backend unit on `127.0.0.1:8787`.
+
+Start the backend:
+
+```sh
+uv run t3-fleet-dashboard --host 127.0.0.1 --port 8787
+```
+
+Or install and start it as a user service:
+
+```sh
+./install.sh --service
+```
+
+Then launch the window from the desktop application menu (“T3 Fleet”) or:
+
+```sh
+t3-fleet-window
+```
+
+Options: `--prefix DIR`, `--no-desktop`, `--uninstall`, `--help`.
+Run from a checkout instead:
+
+```sh
+uv sync
+uv run t3-fleet-dashboard --host 127.0.0.1 --port 8787
+bin/t3-fleet-window
+```
+
+The launcher uses `--url http://127.0.0.1:8787` by default; override with
+`--url` or `T3_FLEET_URL`.
+
+## Configuration
+
+**Zero-config works for a single local T3 Code host**: if no config file is
+found, the backend starts one `local` collector using the machine hostname.
+
+For multiple hosts, copy the example and edit it:
+
+```sh
+mkdir -p ~/.config/t3-fleet-dashboard
+cp config.example.json ~/.config/t3-fleet-dashboard/config.json
+```
+
+```json
+{
+  "poll_interval_s": 1.0,
+  "meta_interval_s": 2.0,
+  "history_points": 900,
+  "hosts": [
+    { "id": "local", "label": "workstation", "kind": "local" },
+    {
+      "id": "build-box",
+      "label": "build-box",
+      "kind": "ssh",
+      "host": "build-box.example.ts.net",
+      "port": 22,
+      "user": "youruser"
+    }
+  ]
+}
+```
+
+- `kind: "ssh"` requires passwordless SSH (`BatchMode=yes`, `accept-new` host
+  keys). If `user` is omitted, the current login name is used.
+- Config lookup order: `--config PATH`, `T3_FLEET_CONFIG`, `./config.json`,
+  `~/.config/t3-fleet-dashboard/config.json`, then the zero-config local host.
+- Keep personal configs out of git: `config.json` is ignored; only
+  `config.example.json` is tracked.
+- Unreachable hosts show an offline card with the last error and retry
+  automatically.
+
+## Using the window
+
+- Select a host in the left sidebar, or switch to **Fleet agents** to search
+  and filter all hosts.
+- `Ctrl+1` / `Ctrl+2` / `Ctrl+3` — Overview / Agents / Processes.
+- `Ctrl+F` — focus process search on Processes, otherwise fleet search.
+- `Esc` — clear search; `Ctrl+R` — refresh now; `F11` — fullscreen.
+
+| Agents & subagents | Processes |
+| --- | --- |
+| ![Fleet agents](docs/screenshots/agents.png) | ![Processes](docs/screenshots/processes.png) |
+
+## T3 Code compatibility
+
+- Tested with **T3 Code `0.1.16-nightly.20261212.6093`** on Linux (Debian 13
+  era, Python 3.11+).
+- Agent/subagent metadata is read **read-only** from T3’s local
+  `~/.t3/userdata/statev2.sqlite` SQLite projection
+  (`orchestration_v2_projection_*` tables). This is an internal T3 schema and
+  may change between T3 releases, especially between stable and nightly.
+- If the projection tables are missing or incompatible, host CPU/memory/disk/
+  network telemetry still works, and the UI shows a schema warning instead of
+  failing. The SQLite queries are isolated in `collector.py` so a future T3
+  HTTP/RPC adapter can be added without touching the GTK frontend.
+- Support for other T3 versions is best-effort until verified; please include
+  your T3 version in bug reports.
+
+## Attribution and limitations
+
+- **Linux only**; the collector reads `/proc`, `/proc/net/dev`, `/proc/diskstats`,
+  `/proc/pressure/*`, `statvfs` and `/sys/class/hwmon`.
+- **Network is host-level only** (RX/TX per interface from `/proc/net/dev`).
+  Per-agent network accounting would need cgroup/eBPF work and is out of scope.
+- Provider processes are matched to running threads by `worktreePath` / session
+  `cwd`, then their descendant process tree is summed. Shared provider pools
+  (for example a shared `opencode serve` process) are marked **shared**;
+  provider-native subagents are marked **shared process** rather than claiming
+  isolated numbers. Unmatched resources show `—`.
+- Recently finished subagents are shown from the last 24 hours.
+- **Not a security boundary**: the local API and window expose process command
+  lines and paths. Keep them on a trusted machine and do not expose the backend
+  to untrusted networks.
+
+## Development
+
+```sh
+uv sync
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest -q
+timeout 12 xvfb-run -a bin/t3-fleet-window --url http://127.0.0.1:8787
+```
+
+The test suite includes collector parsing, attribution, config discovery,
+snapshot API options and a headless GTK smoke test. CI runs the same checks with
+Forgejo Actions (`.forgejo/workflows/ci.yml`).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and
+[CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE) © 2026 Luciano Nery.
