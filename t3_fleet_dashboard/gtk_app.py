@@ -414,9 +414,15 @@ class UsagePanel(Gtk.Box):
         today_totals = totals.get("today") or {}
         range_totals = totals.get("range") or {}
         days = usage.get("days") or 0
+        has_today = bool(usage.get("today_day"))
+        today_text = (
+            f"Today  {tokens(today_totals.get('total_tokens'))} tokens  ·  {money(today_totals.get('cost_usd'))}"
+            if has_today
+            else "Today  —"
+        )
         put(
             self.token_totals,
-            f"Today  {tokens(today_totals.get('total_tokens'))} tokens  ·  {money(today_totals.get('cost_usd'))}"
+            f"{today_text}"
             f"        {days}d total  {tokens(range_totals.get('total_tokens'))} tokens"
             f"  ·  {money(range_totals.get('cost_usd'))}",
         )
@@ -429,7 +435,7 @@ class UsagePanel(Gtk.Box):
             rows.append(
                 (
                     provider.get("label") or provider.get("provider") or "—",
-                    tokens(day.get("total_tokens")),
+                    tokens(day.get("total_tokens")) if has_today else "—",
                     tokens(provider_range.get("total_tokens")),
                     money(provider_range.get("cost_usd")),
                     tokens(provider_range.get("cached_input_tokens")),

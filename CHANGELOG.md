@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Usage totals no longer label the cache's last day as "Today" when the T3 usage
+  summary is stale; the panel shows "Today —" until today's bucket is present.
+
 ### Added
 
 - Native **Usage** tab (`Ctrl+4`) with provider usage limits and token usage
