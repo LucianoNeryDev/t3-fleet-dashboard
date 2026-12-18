@@ -331,7 +331,7 @@ def test_read_token_usage_aggregates_providers_and_totals(tmp_path):
         "readAt": "2026-12-15T23:00:00.000Z",
     }
     cache_path.write_text(json.dumps({"version": 1, "entries": [older_entry, _summary_entry()]}), encoding="utf-8")
-    usage = read_token_usage(cache_path)
+    usage = read_token_usage(cache_path, now=datetime(2026, 12, 16, 17, 0, tzinfo=UTC))
     assert usage["available"] is True
     assert usage["error"] is None
     assert usage["updated_at"] == "2026-12-16T16:57:02.344Z"
@@ -356,6 +356,32 @@ def test_read_token_usage_aggregates_providers_and_totals(tmp_path):
     codex = usage["providers"][1]
     assert codex["today"]["total_tokens"] == 340
     assert codex["range"]["total_tokens"] == 340
+
+
+def test_read_token_usage_does_not_promote_stale_cache_day_to_today(tmp_path):
+    cache_path = tmp_path / "usage-summary-cache-v1.json"
+    cache_path.write_text(json.dumps({"version": 1, "entries": [_summary_entry()]}), encoding="utf-8")
+    usage = read_token_usage(cache_path, now=datetime(2026, 12, 18, 10, 0, tzinfo=UTC))
+    assert usage["available"] is True
+    assert usage["until_day"] == "2026-12-16"
+    assert usage["today_day"] is None
+    assert usage["totals"]["today"]["total_tokens"] == 0
+    assert usage["totals"]["today"]["cost_usd"] == 0.0
+    assert usage["totals"]["range"]["total_tokens"] == 1725
+    assert all(provider["today"]["total_tokens"] == 0 for provider in usage["providers"])
+
+
+def test_read_token_usage_uses_cache_timezone_for_today(tmp_path):
+    cache_path = tmp_path / "usage-summary-cache-v1.json"
+    cache_path.write_text(json.dumps({"version": 1, "entries": [_summary_entry()]}), encoding="utf-8")
+    # 23:30 UTC on 16 Dec is already 17 Dec in Europe/Rome, so the cache day is stale.
+    late_usage = read_token_usage(cache_path, now=datetime(2026, 12, 16, 23, 30, tzinfo=UTC))
+    assert late_usage["today_day"] is None
+    assert late_usage["totals"]["today"]["total_tokens"] == 0
+    # 22:30 UTC on 16 Dec is still 16 Dec in Europe/Rome.
+    live_usage = read_token_usage(cache_path, now=datetime(2026, 12, 16, 22, 30, tzinfo=UTC))
+    assert live_usage["today_day"] == "2026-12-16"
+    assert live_usage["totals"]["today"]["total_tokens"] == 555
 
 
 def test_read_token_usage_missing_or_invalid_cache(tmp_path):

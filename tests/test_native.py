@@ -58,6 +58,7 @@ panel.update({
         "updated_at": "2026-12-16T17:00:00.000Z",
         "since_day": "2026-12-10",
         "until_day": "2026-12-16",
+        "today_day": "2026-12-16",
         "days": 7,
         "timezone": "Europe/Rome",
         "totals": {
@@ -79,6 +80,31 @@ assert len(panel.limits.rows[0].windows.rows) == 2
 assert panel.token_totals.get_visible() and panel.token_table.get_visible()
 assert len(panel.token_table.cells) == 1
 assert panel.token_table.cells[0][1].get_label() == "5.0K"
+panel.update({
+    "provider_limits": [],
+    "token_usage": {
+        "available": True,
+        "updated_at": "2026-12-16T17:00:00.000Z",
+        "since_day": "2026-12-10",
+        "until_day": "2026-12-16",
+        "today_day": None,
+        "days": 7,
+        "timezone": "Europe/Rome",
+        "totals": {
+            "today": {"total_tokens": 0, "cost_usd": 0.0},
+            "range": {"total_tokens": 841758324, "cost_usd": 114.66},
+        },
+        "providers": [{
+            "provider": "claude",
+            "label": "Claude",
+            "today": {"total_tokens": 0, "cost_usd": 0.0},
+            "range": {"total_tokens": 1234567, "cost_usd": 80.42, "cached_input_tokens": 1000000,
+                      "output_tokens": 25000},
+        }],
+    },
+})
+assert "Today  —" in panel.token_totals.get_label()
+assert panel.token_table.cells[0][1].get_label() == "—"
 panel.update({"provider_limits": [], "token_usage": {"available": False, "error": "No cache"}})
 assert not panel.token_table.get_visible()
 window.close()

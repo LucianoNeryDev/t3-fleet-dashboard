@@ -26,6 +26,7 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 CLK_TCK = os.sysconf("SC_CLK_TCK")
@@ -840,7 +841,25 @@ def _finish_token_totals(acc: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def read_token_usage(usage_path: str | Path) -> dict[str, Any]:
+def _usage_today_day(until_day: Any, zone_name: Any, now: datetime | None) -> str | None:
+    """Return until_day only when it is today's date in the summary's timezone."""
+    if not until_day:
+        return None
+    tz = None
+    if isinstance(zone_name, str) and zone_name:
+        try:
+            tz = ZoneInfo(zone_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            tz = None
+    if tz is None:
+        tz = datetime.now().astimezone().tzinfo or UTC
+    current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    return str(until_day) if current.astimezone(tz).date().isoformat() == str(until_day) else None
+
+
+def read_token_usage(usage_path: str | Path, now: datetime | None = None) -> dict[str, Any]:
     """Read T3's usage summary cache and aggregate token usage by provider."""
     path = Path(usage_path)
     if not path.exists():
@@ -871,7 +890,7 @@ def read_token_usage(usage_path: str | Path) -> dict[str, Any]:
     buckets = [bucket for bucket in summary.get("buckets") or [] if isinstance(bucket, dict)]
     until_day = summary.get("untilDay") or max((str(b.get("day")) for b in buckets if b.get("day")), default=None)
     since_day = summary.get("sinceDay") or min((str(b.get("day")) for b in buckets if b.get("day")), default=None)
-    today_day = until_day
+    today_day = _usage_today_day(until_day, summary.get("timeZone"), now)
     days = 0
     if since_day and until_day:
         try:
