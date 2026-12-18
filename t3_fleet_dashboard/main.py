@@ -194,6 +194,10 @@ def derive_host_agents(
                     pcwd = (p.get("cwd") or "").rstrip("/")
                     if pcwd == cwd or pcwd.startswith(cwd + "/"):
                         candidates.append(p)
+        if candidates and wkey and wkey != "unknown":
+            matching = [p for p in candidates if proc_provider_key(p.get("provider")) == wkey]
+            if matching:
+                candidates = matching
         if candidates:
             root = sorted(candidates, key=lambda p: (depth_map.get(int(p["pid"]), 0), int(p["pid"])))[0]
             return root, False, "process_tree"

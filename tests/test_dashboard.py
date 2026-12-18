@@ -96,6 +96,31 @@ def test_attribution_matches_process_tree_and_children():
     assert recent == []
 
 
+def test_attribution_ignores_other_provider_process_in_same_worktree():
+    sample = {
+        "processes": [
+            _proc(50, 1, "codex", category="provider", provider="Codex", cwd="/work/t1", rss=50000),
+            _proc(100, 1, "claude", category="provider", provider="Claude Code", cwd="/work/t1", rss=1000),
+        ]
+    }
+    meta = {
+        "threads": [
+            _thread("t1", "Claude thread", provider="claudeAgent", worktree="/work/t1"),
+            _thread("t2", "Codex thread", provider="codex", worktree="/work/t1"),
+        ],
+        "subagents": [],
+        "provider_sessions": [],
+    }
+    threads, _, _ = derive_host_agents(sample, meta, "host1", "host1")
+    by_id = {t["thread_id"]: t for t in threads}
+    assert by_id["t1"]["resource_source"] == "process_tree"
+    assert by_id["t1"]["pid"] == 100
+    assert by_id["t1"]["rss_bytes"] == 1000
+    assert by_id["t2"]["resource_source"] == "process_tree"
+    assert by_id["t2"]["pid"] == 50
+    assert by_id["t2"]["rss_bytes"] == 50000
+
+
 def test_shared_provider_pool_and_recent_subagents():
     sample = {
         "processes": [
