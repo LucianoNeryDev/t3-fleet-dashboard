@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout
         uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -46,4 +48,4 @@ jobs:
       - name: Build and check distributions
         run: |
           uv build
-          uvx twine check --strict dist/*
+          uv run twine check --strict dist/*
