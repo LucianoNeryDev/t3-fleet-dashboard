@@ -13,6 +13,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import shlex
 import socket
 import sys
@@ -39,6 +40,111 @@ def default_config_path() -> Path:
 def ssh_user(cfg: dict[str, Any]) -> str:
     """Explicit user, else the current login name (never a hard-coded maintainer)."""
     return str(cfg.get("user") or os.environ.get("USER") or getpass.getuser())
+
+
+HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SSH_HOST_RE = re.compile(r"^(?:[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,252})|\[?[0-9A-Fa-f:.]+(?:%[A-Za-z0-9]+)?\]?)$")
+SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+HOST_KEY_POLICIES = {"strict": "yes", "accept-new": "accept-new"}
+
+
+def validate_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Reject configs that would build an unsafe or meaningless collector command.
+
+    Host names and users end up in an `ssh` argv, so a value starting with `-`
+    could be read as an option; host ids end up in a remote shell command line.
+    """
+    if not isinstance(config, dict):
+        raise ValueError("config must be a JSON object")
+    for key in ("poll_interval_s", "meta_interval_s"):
+        value = config.get(key, 1.0)
+        if not isinstance(value, int | float) or isinstance(value, bool) or not 0.2 <= value <= 3600:
+            raise ValueError(f"{key} must be a number between 0.2 and 3600")
+    points = config.get("history_points", 900)
+    if not isinstance(points, int) or isinstance(points, bool) or not 1 <= points <= 100_000:
+        raise ValueError("history_points must be an integer between 1 and 100000")
+    hosts = config.get("hosts", [])
+    if not isinstance(hosts, list):
+        raise ValueError("hosts must be a list")
+    seen: set[str] = set()
+    for index, host in enumerate(hosts):
+        where = f"hosts[{index}]"
+        if not isinstance(host, dict):
+            raise ValueError(f"{where} must be an object")
+        host_id = host.get("id")
+        if not isinstance(host_id, str) or not HOST_ID_RE.match(host_id):
+            raise ValueError(f"{where}.id must be 1-64 characters of letters, digits, '.', '_' or '-'")
+        if host_id in seen:
+            raise ValueError(f"{where}.id {host_id!r} is used twice")
+        seen.add(host_id)
+        kind = host.get("kind", "local")
+        if kind not in ("local", "ssh"):
+            raise ValueError(f"{where}.kind must be 'local' or 'ssh'")
+        if kind != "ssh":
+            continue
+        name = host.get("host")
+        if not isinstance(name, str) or not SSH_HOST_RE.match(name):
+            raise ValueError(f"{where}.host must be a host name or IP address")
+        user = host.get("user")
+        if user is not None and (not isinstance(user, str) or not SSH_USER_RE.match(user)):
+            raise ValueError(f"{where}.user must be a plain login name")
+        port = host.get("port", 22)
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            raise ValueError(f"{where}.port must be an integer between 1 and 65535")
+        timeout = host.get("connect_timeout_s", 5)
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 120:
+            raise ValueError(f"{where}.connect_timeout_s must be an integer between 1 and 120")
+        policy = host.get("host_key_policy", "strict")
+        if policy not in HOST_KEY_POLICIES:
+            raise ValueError(f"{where}.host_key_policy must be 'strict' or 'accept-new'")
+        known_hosts = host.get("known_hosts_file")
+        if known_hosts is not None and (not isinstance(known_hosts, str) or not known_hosts.strip()):
+            raise ValueError(f"{where}.known_hosts_file must be a path")
+    return config
+
+
+def ssh_command(cfg: dict[str, Any], host_id: str, interval: float, meta_interval: float) -> list[str]:
+    """argv that streams the collector to an SSH host.
+
+    Host keys are verified against known_hosts (`StrictHostKeyChecking=yes`) unless
+    the host opts into trust-on-first-use with `host_key_policy: "accept-new"`.
+    Checking is never disabled.
+    """
+    policy = HOST_KEY_POLICIES[cfg.get("host_key_policy", "strict")]
+    args = [
+        "ssh",
+        "-p",
+        str(cfg.get("port", 22)),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={int(cfg.get('connect_timeout_s', 5))}",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        f"StrictHostKeyChecking={policy}",
+    ]
+    if cfg.get("known_hosts_file"):
+        known_hosts = Path(str(cfg["known_hosts_file"])).expanduser()
+        args += ["-o", f"UserKnownHostsFile={known_hosts}"]
+    args += [
+        "--",
+        f"{ssh_user(cfg)}@{cfg.get('host')}",
+        f"python3 -u - --label {shlex.quote(host_id)} --interval {interval} --meta-interval {meta_interval}",
+    ]
+    return args
+
+
+def offline_reason(stderr_tail: str) -> str:
+    """Offline error shown in the window, with a hint for host-key failures."""
+    if "Host key verification failed" in stderr_tail or "REMOTE HOST IDENTIFICATION HAS CHANGED" in stderr_tail:
+        return (
+            "SSH host key not verified: add the host's key to known_hosts after checking its "
+            "fingerprint (see README, SSH hosts). " + stderr_tail
+        )[:400]
+    return stderr_tail[:400]
 
 
 def default_config() -> dict[str, Any]:
@@ -438,7 +544,7 @@ class HostState:
 
 class FleetManager:
     def __init__(self, config: dict[str, Any]) -> None:
-        self.config = config
+        self.config = validate_config(config)
         self.started_at = now_ms()
         self.hosts = [HostState(cfg, int(config.get("history_points", 900))) for cfg in config.get("hosts", [])]
         self.by_id = {h.id: h for h in self.hosts}
@@ -482,23 +588,7 @@ class FleetManager:
             try:
                 # Keep the last offline error visible while retrying; only initial state is "connecting".
                 if cfg.get("kind") == "ssh":
-                    args = [
-                        "ssh",
-                        "-p",
-                        str(cfg.get("port", 22)),
-                        "-o",
-                        "BatchMode=yes",
-                        "-o",
-                        f"ConnectTimeout={int(cfg.get('connect_timeout_s', 5))}",
-                        "-o",
-                        "ServerAliveInterval=10",
-                        "-o",
-                        "ServerAliveCountMax=3",
-                        "-o",
-                        "StrictHostKeyChecking=accept-new",
-                        f"{ssh_user(cfg)}@{cfg.get('host')}",
-                        f"python3 -u - --label {shlex.quote(host.id)} --interval {self.poll_interval} --meta-interval {self.meta_interval}",
-                    ]
+                    args = ssh_command(cfg, host.id, self.poll_interval, self.meta_interval)
                     proc = await asyncio.create_subprocess_exec(
                         *args,
                         stdin=asyncio.subprocess.PIPE,
@@ -556,7 +646,7 @@ class FleetManager:
                     host.handle_message(msg)
                 rc = await proc.wait()
                 detail = "; ".join(stderr_tail) if stderr_tail else f"collector exited with code {rc}"
-                raise RuntimeError(detail[:400])
+                raise RuntimeError(offline_reason(detail))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -566,7 +656,7 @@ class FleetManager:
                     except ProcessLookupError:
                         pass
                 tail = "; ".join(stderr_tail)
-                host.set_status("offline", tail[:400] if tail else str(exc)[:400])
+                host.set_status("offline", offline_reason(tail) if tail else str(exc)[:400])
             finally:
                 if stderr_task is not None:
                     stderr_task.cancel()
