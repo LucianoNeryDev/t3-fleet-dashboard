@@ -2,14 +2,37 @@
 name = "t3-fleet-dashboard"
 version = "0.1.0"
 description = "Unofficial native GTK4 fleet monitor for T3 Code hosts, agents and resources"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Luciano Nery", email = "luciano@lucianonery.dev" }]
 requires-python = ">=3.11"
+keywords = ["t3-code", "monitoring", "gtk4", "libadwaita", "fleet", "agents"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: X11 Applications :: GTK",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Monitoring",
+]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn>=0.30.0",
 ]
 
+[project.urls]
+Source = "https://git.lucianonery.dev/LucianoNeryDev/t3-fleet-dashboard"
+Issues = "https://git.lucianonery.dev/LucianoNeryDev/t3-fleet-dashboard/issues"
+Changelog = "https://git.lucianonery.dev/LucianoNeryDev/t3-fleet-dashboard/src/branch/master/CHANGELOG.md"
+
 [project.scripts]
 t3-fleet-dashboard = "t3_fleet_dashboard.main:main"
+t3-fleet-window = "t3_fleet_dashboard.window:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -17,6 +40,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["t3_fleet_dashboard"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [".forgejo", ".github", "docs/screenshots", ".gitignore"]
 
 [dependency-groups]
 dev = [
