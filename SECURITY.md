@@ -24,8 +24,11 @@ a fix is prepared.
 
 T3 Fleet Dashboard is a local, read-only companion tool:
 
-- The backend binds to `127.0.0.1` by default and has no authentication layer.
-  Do not expose it to untrusted networks.
+- The backend binds to `127.0.0.1` by default. Without a token it answers only
+  requests whose `Host` header is a loopback name, and it refuses a non-loopback
+  bind address unless it is started with `--token-file`, in which case every
+  request needs `Authorization: Bearer <token>`. There is no TLS: do not expose
+  it to untrusted networks.
 - The GTK window and API show process command lines, local paths and hostnames.
   Keep the dashboard on a trusted machine.
 - The project does not write to T3 state, signal processes, or transmit data to

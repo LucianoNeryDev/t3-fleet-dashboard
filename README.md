@@ -249,6 +249,26 @@ cp config.example.json ~/.config/t3-fleet-dashboard/config.json
   lines and paths. Keep them on a trusted machine and do not expose the backend
   to untrusted networks.
 
+## Local API access
+
+The backend binds `127.0.0.1` by default. Without a token it serves only
+requests whose `Host` header names the loopback interface (`127.0.0.1`,
+`localhost`, `[::1]`), so a web page cannot read it through DNS rebinding.
+
+To reach it from another machine (unreleased), start it with a bearer token in
+a file that only you can read; the backend refuses any non-loopback bind
+address without one:
+
+```sh
+umask 077; head -c 32 /dev/urandom | base64 > ~/.config/t3-fleet-dashboard/token
+uv run t3-fleet-dashboard --host 0.0.0.0 --token-file ~/.config/t3-fleet-dashboard/token
+t3-fleet-window --url http://dashboard-host:8787 --token-file ~/.config/t3-fleet-dashboard/token
+```
+
+The token travels in clear text over plain HTTP: put the backend behind a VPN
+or an SSH tunnel (`ssh -L 8787:127.0.0.1:8787 dashboard-host`) rather than on
+an open network. Both commands also read `T3_FLEET_TOKEN_FILE`.
+
 ## Development
 
 ```sh
