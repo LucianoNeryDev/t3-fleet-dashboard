@@ -7,7 +7,7 @@ import threading
 import time
 from datetime import UTC, datetime
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import gi
 
@@ -592,10 +592,11 @@ def matches(query, *values):
 
 
 class Window(Adw.ApplicationWindow):
-    def __init__(self, app, url):
+    def __init__(self, app, url, token=None):
         super().__init__(application=app, title="T3 Fleet — Unofficial", default_width=1240, default_height=850)
         self.set_size_request(820, 560)
         self.url = url.rstrip("/")
+        self.headers = {"Authorization": f"Bearer {token}"} if token else {}
         self.hosts = {}
         self.selected = ""
         self.last = 0
@@ -736,7 +737,8 @@ class Window(Adw.ApplicationWindow):
 
     def fetch(self, query):
         try:
-            with urlopen(f"{self.url}/api/snapshot?{query}", timeout=3) as response:
+            request = Request(f"{self.url}/api/snapshot?{query}", headers=self.headers)
+            with urlopen(request, timeout=3) as response:
                 data = json.load(response)["hosts"]
         except (OSError, ValueError, KeyError, TypeError):
             data = None
@@ -860,9 +862,18 @@ class Window(Adw.ApplicationWindow):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default=os.environ.get("T3_FLEET_URL", "http://127.0.0.1:8787"))
+    parser.add_argument(
+        "--token-file",
+        default=os.environ.get("T3_FLEET_TOKEN_FILE"),
+        help="file holding the backend's bearer token, if it was started with one",
+    )
     args = parser.parse_args()
+    token = None
+    if args.token_file:
+        with open(os.path.expanduser(args.token_file), encoding="utf-8") as fh:
+            token = fh.read().strip()
     app = Adw.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
-    app.connect("activate", lambda app: Window(app, args.url).present())
+    app.connect("activate", lambda app: Window(app, args.url, token).present())
     Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
     return app.run(None)
 

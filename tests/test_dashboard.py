@@ -178,7 +178,7 @@ def test_detect_provider_avoids_false_positives():
 def test_api_snapshot_empty_fleet():
     cfg = {"poll_interval_s": 1.0, "meta_interval_s": 2.0, "history_points": 10, "hosts": []}
     app = create_app(cfg)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8787") as client:
         r = client.get("/api/snapshot")
         assert r.status_code == 200
         data = r.json()
@@ -192,7 +192,7 @@ def test_api_snapshot_empty_fleet():
 
 def test_snapshot_detail_projection():
     app = create_app({"hosts": [{"id": "a"}, {"id": "b"}]})
-    client = TestClient(app)  # No lifespan, so no collectors.
+    client = TestClient(app, base_url="http://127.0.0.1:8787")  # No lifespan, so no collectors.
     app.state.manager.hosts[0].history.extend({"t": i} for i in range(130))
     full = client.get("/api/snapshot").json()["hosts"]
     assert len(full[0]["history"]) == 130

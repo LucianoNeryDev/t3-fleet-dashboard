@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- The backend refuses a non-loopback bind address unless it is started with
+  `--token-file` (or `T3_FLEET_TOKEN_FILE`); with a token every request needs
+  `Authorization: Bearer <token>`, compared in constant time. The window sends
+  it with the same option.
+- Without a token, requests whose `Host` header is not a loopback name get
+  `421`, which blocks DNS-rebinding reads of the API from a browser.
+- API responses carry `Cache-Control: no-store`; `detail` is limited to 128
+  characters.
+
 ### Fixed
 
 - Usage totals no longer label the cache's last day as "Today" when the T3 usage

@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import hmac
+import ipaddress
 import json
 import os
 import shlex
@@ -21,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -603,7 +605,47 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     return default_config()
 
 
-def create_app(config: dict[str, Any] | None = None) -> FastAPI:
+LOOPBACK_NAMES = {"localhost", "127.0.0.1", "::1", "[::1]"}
+
+
+def is_loopback(host: str) -> bool:
+    """True for loopback bind addresses and host names (127.0.0.0/8, ::1, localhost)."""
+    name = host.strip().lower()
+    if name in LOOPBACK_NAMES:
+        return True
+    try:
+        return ipaddress.ip_address(name.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def request_host_name(header: str) -> str:
+    """Host header without its port: `127.0.0.1:8787` -> `127.0.0.1`, `[::1]:8787` -> `[::1]`."""
+    value = header.strip().lower()
+    if value.startswith("["):
+        return value.split("]", 1)[0] + "]"
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def read_token_file(path: str | Path) -> str:
+    """Read an API token from a file that only its owner can read."""
+    candidate = Path(path).expanduser()
+    mode = candidate.stat().st_mode
+    if mode & 0o077:
+        raise PermissionError(f"token file {candidate} must not be readable by group or others (chmod 600)")
+    token = candidate.read_text(encoding="utf-8").strip()
+    if len(token) < 16:
+        raise ValueError(f"token in {candidate} is shorter than 16 characters")
+    return token
+
+
+def create_app(config: dict[str, Any] | None = None, token: str | None = None) -> FastAPI:
+    """Build the read-only API.
+
+    Without a token, only requests whose Host header names the loopback interface are
+    served, which stops a web page from reading the API through DNS rebinding. With a
+    token, every request must carry `Authorization: Bearer <token>`.
+    """
     cfg = config if config is not None else load_config()
     manager = FleetManager(cfg)
 
@@ -618,9 +660,27 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
 
     app = FastAPI(title="T3 Fleet Dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.manager = manager
+    expected = f"Bearer {token}".encode() if token else None
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        if expected is not None:
+            supplied = request.headers.get("authorization", "").encode()
+            if not hmac.compare_digest(supplied, expected):
+                return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        elif not is_loopback(request_host_name(request.headers.get("host", ""))):
+            return JSONResponse({"error": "host not allowed"}, status_code=421)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
 
     @app.get("/api/snapshot")
-    async def snapshot(history: bool = True, detail: str | None = None, processes: bool = True) -> JSONResponse:
+    async def snapshot(
+        history: bool = True,
+        detail: str | None = Query(None, max_length=128),
+        processes: bool = True,
+    ) -> JSONResponse:
         payload = manager.snapshot(include_history=history and detail is None)
         for host in payload["hosts"]:
             selected = detail is None or host["id"] == detail
@@ -639,13 +699,21 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="T3 Fleet Dashboard")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--config", default=None)
+    parser.add_argument(
+        "--token-file",
+        default=os.environ.get("T3_FLEET_TOKEN_FILE"),
+        help="file (mode 600) holding a bearer token every request must send; required off loopback",
+    )
     args = parser.parse_args()
     import uvicorn
 
-    app = create_app(load_config(args.config))
+    token = read_token_file(args.token_file) if args.token_file else None
+    if token is None and not is_loopback(args.host):
+        parser.error(f"refusing to bind {args.host} without --token-file: the API exposes process command lines")
+    app = create_app(load_config(args.config), token=token)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info", timeout_graceful_shutdown=3)
 
 
