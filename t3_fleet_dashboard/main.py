@@ -29,7 +29,7 @@ from fastapi.responses import JSONResponse
 
 ROOT = Path(__file__).resolve().parent.parent
 COLLECTOR_PATH = Path(__file__).resolve().parent / "collector.py"
-ACTIVE_RUN_STATES = {"running", "queued", "waiting", "starting", "in_progress", "pending"}
+ACTIVE_RUN_STATES = {"running", "queued", "preparing", "waiting", "starting", "in_progress", "pending"}
 
 
 def default_config_path() -> Path:

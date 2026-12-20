@@ -234,9 +234,14 @@ the fingerprint does the same. Per-host options (unreleased):
   `~/.t3/userdata/statev2.sqlite` SQLite projection
   (`orchestration_v2_projection_*` tables). This is an internal T3 schema and
   may change between T3 releases, especially between stable and nightly.
+- The projection reader is tested against synthetic databases built from the
+  DDL of T3 Code `0.1.18-nightly.20261219.6491` (projection `schema_version`
+  2, in `tests/fixtures/`) and against the same tables without the columns
+  later migrations appended. Columns added by later releases (`driver`,
+  `provider_instance_id`) are read as empty when absent (unreleased).
 - If the projection tables are missing or incompatible, host CPU/memory/disk/
-  network telemetry still works, and the UI shows a schema warning instead of
-  failing. The SQLite queries are isolated in `collector.py` so a future T3
+  network telemetry still works, and the UI shows a schema warning naming the
+  missing table or column instead of failing. The SQLite queries are isolated in `collector.py` so a future T3
   HTTP/RPC adapter can be added without touching the GTK frontend.
 - Provider limits are read-only observations from T3's own artifacts: Claude
   `rate_limit_event` entries and Codex `account/rateLimits/updated` entries in

@@ -29,6 +29,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- On a T3 state database without the later `provider_instance_id`/`driver`
+  columns, the thread query failed silently and no agents were shown. Optional
+  columns are now read as empty when absent, a missing required column is
+  reported as a schema error, and SQLite errors are no longer swallowed.
+- Runs in T3's `preparing` state count as active.
 - Usage totals no longer label the cache's last day as "Today" when the T3 usage
   summary is stale; the panel shows "Today —" until today's bucket is present.
 
