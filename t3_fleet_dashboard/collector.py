@@ -75,7 +75,7 @@ INACTIVE_SUBAGENT_STATES = {
     "error",
     "aborted",
 }
-ACTIVE_THREAD_STATES = {"running", "queued", "waiting", "starting", "in_progress", "pending"}
+ACTIVE_THREAD_STATES = {"running", "queued", "preparing", "waiting", "starting", "in_progress", "pending"}
 
 
 def _read_text(path: str | Path) -> str:
@@ -1346,6 +1346,53 @@ def categorize(name: str, cmdline: str, exe: str, provider: str | None) -> str:
     return "other"
 
 
+# Columns the collector reads from T3's projection tables. Required columns must exist;
+# optional ones were added by later T3 releases (ALTER TABLE) and read as NULL when absent.
+T3_TABLES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "orchestration_v2_projection_threads": (
+        ("thread_id", "project_id", "title", "created_at", "updated_at", "deleted_at", "payload_json"),
+        ("provider_instance_id", "archived_at"),
+    ),
+    "orchestration_v2_projection_runs": (
+        ("run_id", "thread_id", "ordinal", "provider", "status", "requested_at", "payload_json"),
+        ("completed_at",),
+    ),
+    "orchestration_v2_projection_subagents": (
+        ("subagent_id", "thread_id", "status", "updated_at", "payload_json"),
+        (
+            "run_id",
+            "parent_node_id",
+            "provider",
+            "child_thread_id",
+            "origin",
+            "started_at",
+            "completed_at",
+            "driver",
+            "provider_instance_id",
+        ),
+    ),
+    "orchestration_v2_projection_provider_sessions": (
+        ("provider_session_id", "thread_id", "status", "updated_at", "payload_json"),
+        ("provider", "model", "driver", "provider_instance_id"),
+    ),
+}
+ACTIVE_STATES_SQL = ",".join(f"'{state}'" for state in sorted(ACTIVE_THREAD_STATES))
+INACTIVE_STATES_SQL = ",".join(f"'{state}'" for state in sorted(INACTIVE_SUBAGENT_STATES))
+
+
+def _columns(con: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in con.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _select(alias: str, table: str, columns: set[str], prefix: str = "") -> str:
+    """`alias.col AS prefixcol` for every known column, `NULL AS ...` for optional ones T3 lacks."""
+    required, optional = T3_TABLES[table]
+    return ", ".join(
+        f"{alias}.{name} AS {prefix}{name}" if name in columns else f"NULL AS {prefix}{name}"
+        for name in (*required, *optional)
+    )
+
+
 class Collector:
     def __init__(self, label: str, t3_db: str, include_all_processes: bool = True) -> None:
         self.label = label
@@ -1718,14 +1765,24 @@ class Collector:
             if missing_required:
                 meta["error"] = "Unsupported T3 state schema (missing " + ", ".join(missing_required) + ")"
                 return meta
+            columns = {name: _columns(con, name) for name in T3_TABLES if name in tables}
+            missing_columns = [
+                f"{name}.{column}"
+                for name, cols in columns.items()
+                for column in T3_TABLES[name][0]
+                if column not in cols
+            ]
+            if missing_columns:
+                meta["error"] = "Unsupported T3 state schema (missing column " + ", ".join(missing_columns) + ")"
+                return meta
             cutoff = (datetime.now(UTC) - timedelta(hours=24)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-            meta["threads"] = self._query_threads(con, cutoff)
+            meta["threads"] = self._query_threads(con, cutoff, columns)
             optional = ("orchestration_v2_projection_subagents", "orchestration_v2_projection_provider_sessions")
             missing_optional = [name for name in optional if name not in tables]
             if "orchestration_v2_projection_subagents" in tables:
-                meta["subagents"] = self._query_subagents(con, cutoff)
+                meta["subagents"] = self._query_subagents(con, cutoff, columns)
             if "orchestration_v2_projection_provider_sessions" in tables:
-                meta["provider_sessions"] = self._query_provider_sessions(con)
+                meta["provider_sessions"] = self._query_provider_sessions(con, columns)
             if missing_optional:
                 meta["error"] = "T3 state schema partial (missing " + ", ".join(missing_optional) + ")"
         except sqlite3.Error as exc:
@@ -1738,32 +1795,26 @@ class Collector:
                     pass
         return meta
 
-    def _query_threads(self, con: sqlite3.Connection, cutoff: str) -> list[dict[str, Any]]:
-        try:
-            rows = con.execute(
-                """
-                SELECT t.thread_id, t.project_id, t.title, t.provider_instance_id,
-                       t.created_at, t.updated_at, t.archived_at, t.deleted_at,
-                       t.payload_json,
-                       r.run_id, r.status AS run_status, r.provider AS run_provider,
-                       r.requested_at, r.completed_at, r.payload_json AS run_payload
-                FROM orchestration_v2_projection_threads t
-                LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
-                    SELECT run_id FROM orchestration_v2_projection_runs
-                    WHERE thread_id = t.thread_id ORDER BY ordinal DESC LIMIT 1
-                )
-                WHERE t.deleted_at IS NULL
-                  AND (
-                    r.status IN ('running','queued','waiting','starting','in_progress','pending')
-                    OR t.updated_at >= ?
-                  )
-                ORDER BY COALESCE(r.requested_at, t.updated_at) DESC
-                LIMIT 160
-                """,
-                (cutoff,),
-            ).fetchall()
-        except sqlite3.Error:
-            return []
+    def _query_threads(
+        self, con: sqlite3.Connection, cutoff: str, columns: dict[str, set[str]]
+    ) -> list[dict[str, Any]]:
+        threads = _select("t", "orchestration_v2_projection_threads", columns["orchestration_v2_projection_threads"])
+        runs = _select("r", "orchestration_v2_projection_runs", columns["orchestration_v2_projection_runs"], "r_")
+        rows = con.execute(
+            f"""
+            SELECT {threads}, {runs}
+            FROM orchestration_v2_projection_threads t
+            LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
+                SELECT run_id FROM orchestration_v2_projection_runs
+                WHERE thread_id = t.thread_id ORDER BY ordinal DESC LIMIT 1
+            )
+            WHERE t.deleted_at IS NULL
+              AND (r.status IN ({ACTIVE_STATES_SQL}) OR t.updated_at >= ?)
+            ORDER BY COALESCE(r.requested_at, t.updated_at) DESC
+            LIMIT 160
+            """,
+            (cutoff,),
+        ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
             try:
@@ -1771,7 +1822,7 @@ class Collector:
             except (TypeError, ValueError):
                 payload = {}
             try:
-                run_payload = json.loads(row["run_payload"] or "{}")
+                run_payload = json.loads(row["r_payload_json"] or "{}")
             except (TypeError, ValueError):
                 run_payload = {}
             model_sel = payload.get("modelSelection") or {}
@@ -1785,7 +1836,7 @@ class Collector:
                     "thread_id": row["thread_id"],
                     "project_id": row["project_id"],
                     "title": row["title"] or "(untitled)",
-                    "provider_instance_id": row["provider_instance_id"] or row["run_provider"],
+                    "provider_instance_id": row["provider_instance_id"] or row["r_provider"],
                     "model": model,
                     "worktree_path": payload.get("worktreePath"),
                     "branch": payload.get("branch"),
@@ -1795,33 +1846,30 @@ class Collector:
                     else None,
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
-                    "run_id": row["run_id"],
-                    "run_status": row["run_status"],
-                    "run_provider": row["run_provider"],
-                    "requested_at": row["requested_at"] or run_payload.get("requestedAt"),
-                    "started_at": run_payload.get("startedAt") or row["requested_at"],
-                    "completed_at": row["completed_at"] or run_payload.get("completedAt"),
+                    "run_id": row["r_run_id"],
+                    "run_status": row["r_status"],
+                    "run_provider": row["r_provider"],
+                    "requested_at": row["r_requested_at"] or run_payload.get("requestedAt"),
+                    "started_at": run_payload.get("startedAt") or row["r_requested_at"],
+                    "completed_at": row["r_completed_at"] or run_payload.get("completedAt"),
                 }
             )
         return out
 
-    def _query_subagents(self, con: sqlite3.Connection, cutoff: str) -> list[dict[str, Any]]:
-        try:
-            rows = con.execute(
-                """
-                SELECT subagent_id, thread_id, run_id, parent_node_id, provider,
-                       child_thread_id, origin, status, started_at, completed_at,
-                       updated_at, payload_json, driver, provider_instance_id
-                FROM orchestration_v2_projection_subagents
-                WHERE status NOT IN ('completed','failed','cancelled','canceled','interrupted','error','aborted')
-                   OR updated_at >= ?
-                ORDER BY COALESCE(started_at, updated_at) DESC
-                LIMIT 160
-                """,
-                (cutoff,),
-            ).fetchall()
-        except sqlite3.Error:
-            return []
+    def _query_subagents(
+        self, con: sqlite3.Connection, cutoff: str, columns: dict[str, set[str]]
+    ) -> list[dict[str, Any]]:
+        table = "orchestration_v2_projection_subagents"
+        rows = con.execute(
+            f"""
+            SELECT {_select("s", table, columns[table])}
+            FROM {table} s
+            WHERE s.status NOT IN ({INACTIVE_STATES_SQL}) OR s.updated_at >= ?
+            ORDER BY COALESCE(started_at, s.updated_at) DESC
+            LIMIT 160
+            """,
+            (cutoff,),
+        ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
             try:
@@ -1855,22 +1903,19 @@ class Collector:
             )
         return out
 
-    def _query_provider_sessions(self, con: sqlite3.Connection) -> list[dict[str, Any]]:
-        try:
-            rows = con.execute(
-                """
-                SELECT provider_session_id, thread_id, provider, status, model, updated_at,
-                       payload_json, driver, provider_instance_id
-                FROM orchestration_v2_projection_provider_sessions
-                WHERE status IN ('running','starting','busy')
-                   OR updated_at >= ?
-                ORDER BY updated_at DESC
-                LIMIT 80
-                """,
-                ((datetime.now(UTC) - timedelta(hours=6)).isoformat(timespec="milliseconds").replace("+00:00", "Z"),),
-            ).fetchall()
-        except sqlite3.Error:
-            return []
+    def _query_provider_sessions(self, con: sqlite3.Connection, columns: dict[str, set[str]]) -> list[dict[str, Any]]:
+        table = "orchestration_v2_projection_provider_sessions"
+        cutoff = (datetime.now(UTC) - timedelta(hours=6)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        rows = con.execute(
+            f"""
+            SELECT {_select("p", table, columns[table])}
+            FROM {table} p
+            WHERE p.status IN ('running','starting','busy') OR p.updated_at >= ?
+            ORDER BY p.updated_at DESC
+            LIMIT 80
+            """,
+            (cutoff,),
+        ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
             try:
