@@ -224,7 +224,27 @@ the fingerprint does the same. Per-host options (unreleased):
 
 | Agents & subagents | Processes |
 | --- | --- |
-| ![Fleet agents](docs/screenshots/agents.png) | ![Processes](docs/screenshots/processes.png) |
+| ![Agents and subagents of one host](docs/screenshots/agents.png) | ![Processes](docs/screenshots/processes.png) |
+
+| Usage | Fleet agents |
+| --- | --- |
+| ![Provider limits and token usage](docs/screenshots/usage.png) | ![Fleet agents across hosts](docs/screenshots/fleet-agents.png) |
+
+The screenshots show the synthetic demo fleet, not real machines.
+
+## Demo mode
+
+`t3-fleet-dashboard --demo` (unreleased) serves an invented four-host fleet
+(threads, subagents, processes, provider limits and token usage) through the
+normal backend, so you can try the window without T3 Code or SSH hosts:
+
+```sh
+uv run t3-fleet-dashboard --demo
+bin/t3-fleet-window
+```
+
+`scripts/screenshots.sh` regenerates `docs/screenshots/` from it headless,
+under `xvfb-run` with ImageMagick's `import`.
 
 ## T3 Code compatibility
 
