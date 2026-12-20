@@ -16,6 +16,13 @@ All notable changes to this project are documented here. The format follows
   `421`, which blocks DNS-rebinding reads of the API from a browser.
 - API responses carry `Cache-Control: no-store`; `detail` is limited to 128
   characters.
+- SSH collectors verify host keys with `StrictHostKeyChecking=yes` instead of
+  `accept-new`, so a host is trusted only once its key is in `known_hosts`.
+  Per-host `known_hosts_file` and an explicit `host_key_policy: "accept-new"`
+  opt-in are available; an unverified key is reported on the host card.
+- The config is validated before any collector starts: host ids, SSH host
+  names, users, ports and intervals with unexpected values are rejected, and
+  the SSH destination follows `--` so it can never be parsed as an option.
 
 ### Fixed
 

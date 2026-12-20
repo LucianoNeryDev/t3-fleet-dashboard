@@ -176,14 +176,40 @@ cp config.example.json ~/.config/t3-fleet-dashboard/config.json
 }
 ```
 
-- `kind: "ssh"` requires passwordless SSH (`BatchMode=yes`, `accept-new` host
-  keys). If `user` is omitted, the current login name is used.
+- `kind: "ssh"` requires passwordless SSH (`BatchMode=yes`) and a host key that
+  is already in `known_hosts`; see [SSH hosts](#ssh-hosts). If `user` is
+  omitted, the current login name is used.
+- The config is validated at start-up: host ids, SSH host names, users and
+  ports with unexpected characters (for example a leading `-`) are rejected.
 - Config lookup order: `--config PATH`, `T3_FLEET_CONFIG`, `./config.json`,
   `~/.config/t3-fleet-dashboard/config.json`, then the zero-config local host.
 - Keep personal configs out of git: `config.json` is ignored; only
   `config.example.json` is tracked.
 - Unreachable hosts show an offline card with the last error and retry
   automatically.
+
+### SSH hosts
+
+The collector is streamed with `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes`,
+so an unknown or changed host key stops the connection and the host card shows
+`SSH host key not verified`. Host-key checking is never turned off. Add the key
+once, after comparing its fingerprint with the one the host itself reports
+(`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on that host):
+
+```sh
+ssh-keyscan -p 22 -t ed25519 build-box.example.ts.net > /tmp/build-box.key
+ssh-keygen -lf /tmp/build-box.key          # compare with the host's own output
+cat /tmp/build-box.key >> ~/.ssh/known_hosts
+```
+
+Logging in once with `ssh user@host` and accepting the prompt after checking
+the fingerprint does the same. Per-host options (unreleased):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `known_hosts_file` | OpenSSH default | `UserKnownHostsFile` to verify this host against |
+| `host_key_policy` | `"strict"` | `"accept-new"` trusts a host's key the first time it is seen (trust on first use) and still refuses a changed key |
+| `connect_timeout_s` | `5` | SSH `ConnectTimeout` in seconds |
 
 ## Using the window
 
