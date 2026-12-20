@@ -39,6 +39,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `t3-fleet-dashboard --demo` serves a synthetic fleet through the real backend
+  and attribution code; `scripts/screenshots.sh` renders the README
+  screenshots from it headless. The screenshots now include the Usage tab and
+  the fleet agents view.
 - Native **Usage** tab (`Ctrl+4`) with provider usage limits and token usage
   from T3's read-only caches/logs: Claude and Codex limit windows with reset
   countdowns and warning/limit-reached states, configured HTTP quota sources

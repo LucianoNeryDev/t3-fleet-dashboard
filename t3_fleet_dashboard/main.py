@@ -554,6 +554,11 @@ class FleetManager:
         self.meta_interval = float(config.get("meta_interval_s", 2.0))
 
     async def start(self) -> None:
+        if self.config.get("demo"):
+            from t3_fleet_dashboard.demo import feed
+
+            self.tasks.append(asyncio.create_task(feed(self), name="demo-feed"))
+            return
         for host in self.hosts:
             self.tasks.append(asyncio.create_task(self._run_host(host), name=f"collector-{host.id}"))
 
@@ -797,13 +802,24 @@ def main() -> None:
         default=os.environ.get("T3_FLEET_TOKEN_FILE"),
         help="file (mode 600) holding a bearer token every request must send; required off loopback",
     )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="serve a synthetic fleet instead of collecting real data (for screenshots and trying the window)",
+    )
     args = parser.parse_args()
     import uvicorn
 
     token = read_token_file(args.token_file) if args.token_file else None
     if token is None and not is_loopback(args.host):
         parser.error(f"refusing to bind {args.host} without --token-file: the API exposes process command lines")
-    app = create_app(load_config(args.config), token=token)
+    if args.demo:
+        from t3_fleet_dashboard.demo import demo_config
+
+        config = demo_config()
+    else:
+        config = load_config(args.config)
+    app = create_app(config, token=token)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info", timeout_graceful_shutdown=3)
 
 
