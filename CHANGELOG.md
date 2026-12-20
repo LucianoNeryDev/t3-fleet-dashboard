@@ -39,6 +39,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The wheel now carries full package metadata (readme, licence, URLs,
+  classifiers) and a `t3-fleet-window` command that runs the window with the
+  system Python when the install's own Python lacks GTK 4.
+- `install.sh --check` reports missing requirements without installing.
+- `install.sh --uninstall` stops, disables and removes the user service
+  instead of leaving it behind; the service unit sets `NoNewPrivileges=yes`
+  and `UMask=0077`, and a failed service start is reported.
 - `t3-fleet-dashboard --demo` serves a synthetic fleet through the real backend
   and attribution code; `scripts/screenshots.sh` renders the README
   screenshots from it headless. The screenshots now include the Usage tab and

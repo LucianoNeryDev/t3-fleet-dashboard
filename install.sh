@@ -12,6 +12,7 @@ APP_ID="dev.lucianonery.T3Fleet"
 WITH_SERVICE=0
 NO_DESKTOP=0
 UNINSTALL=0
+CHECK=0
 PORT="${PORT:-8787}"
 
 usage() {
@@ -23,7 +24,9 @@ Options:
   --service        Also install and start the systemd --user backend service
                    on 127.0.0.1:${PORT:-8787}; requires uv
   --no-desktop     Do not install the .desktop file or icon
-  --uninstall      Remove files installed by this script
+  --uninstall      Stop and remove the user service (if any) and every file
+                   installed by this script
+  --check          Report which requirements are present and exit
   -h, --help       Show this help
 
 The GTK window uses /usr/bin/python3 with system PyGObject (GTK4, libadwaita,
@@ -37,6 +40,7 @@ while [ $# -gt 0 ]; do
         --service) WITH_SERVICE=1; shift ;;
         --no-desktop) NO_DESKTOP=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
+        --check) CHECK=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -51,13 +55,43 @@ ICONS="$DATADIR/icons/hicolor/scalable/apps"
 SERVICE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 SERVICE_FILE="$SERVICE_DIR/t3-fleet-dashboard.service"
 
+has_gtk() {
+    [ -x /usr/bin/python3 ] && /usr/bin/python3 -c 'import gi, cairo; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")' 2>/dev/null
+}
+
+if [ "$CHECK" -eq 1 ]; then
+    missing=0
+    report() {
+        if [ "$2" -eq 0 ]; then
+            echo "ok       $1"
+        else
+            echo "missing  $1${3:+ ($3)}"
+            missing=1
+        fi
+    }
+    [ -x /usr/bin/python3 ]; report "/usr/bin/python3" $?
+    has_gtk; report "GTK 4 + libadwaita PyGObject bindings" $? "python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1"
+    command -v uv >/dev/null 2>&1; report "uv (backend and --service)" $? "https://docs.astral.sh/uv/"
+    command -v ssh >/dev/null 2>&1; report "ssh (remote hosts only)" $? "openssh-client"
+    command -v systemctl >/dev/null 2>&1; report "systemctl (--service only)" $?
+    exit "$missing"
+fi
+
 if [ "$UNINSTALL" -eq 1 ]; then
+    if [ -f "$SERVICE_FILE" ]; then
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user disable --now t3-fleet-dashboard.service >/dev/null 2>&1 || true
+        fi
+        rm -f "$SERVICE_FILE"
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user daemon-reload >/dev/null 2>&1 || true
+        fi
+        echo "Removed user service $SERVICE_FILE."
+    fi
     rm -f "$BINDIR/t3-fleet-window" "$APPLICATIONS/$APP_ID.desktop" "$ICONS/$APP_ID.svg"
     rm -rf "$APPDIR"
-    if [ -f "$SERVICE_FILE" ]; then
-        echo "Note: $SERVICE_FILE was left in place; disable/remove it manually if installed with --service."
-    fi
     echo "Removed T3 Fleet Dashboard files from $DATADIR and $BINDIR."
+    echo "Configuration in ${XDG_CONFIG_HOME:-$HOME/.config}/t3-fleet-dashboard was left in place."
     exit 0
 fi
 
@@ -68,7 +102,7 @@ if [ ! -f /usr/bin/python3 ]; then
     echo "error: /usr/bin/python3 not found" >&2
     exit 1
 fi
-if ! /usr/bin/python3 -c 'import gi, cairo; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")' 2>/dev/null; then
+if ! has_gtk; then
     echo "error: system Python is missing GTK4/libadwaita PyGObject bindings." >&2
     echo "Install python3-gi, python3-gi-cairo, gir1.2-gtk-4.0 and gir1.2-adw-1" >&2
     echo "(or your distribution's equivalents) and re-run." >&2
@@ -127,14 +161,19 @@ ExecStart=$UV run --project $APPDIR t3-fleet-dashboard --host 127.0.0.1 --port $
 Restart=on-failure
 RestartSec=5
 Environment=HOME=$HOME
+NoNewPrivileges=yes
+UMask=0077
 
 [Install]
 WantedBy=default.target
 EOF
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user daemon-reload || true
-        systemctl --user enable --now t3-fleet-dashboard.service || true
-        echo "Backend service: $SERVICE_FILE"
+        if systemctl --user enable --now t3-fleet-dashboard.service; then
+            echo "Backend service: $SERVICE_FILE"
+        else
+            echo "warning: wrote $SERVICE_FILE but could not start it; see 'systemctl --user status t3-fleet-dashboard'." >&2
+        fi
     else
         echo "Wrote $SERVICE_FILE (systemctl not available to start it)."
     fi

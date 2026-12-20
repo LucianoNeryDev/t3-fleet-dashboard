@@ -133,8 +133,31 @@ Then launch the window from the desktop application menu (“T3 Fleet”) or:
 t3-fleet-window
 ```
 
-Options: `--prefix DIR`, `--no-desktop`, `--uninstall`, `--help`.
-Run from a checkout instead:
+Options: `--prefix DIR`, `--no-desktop`, `--uninstall`, `--help`. Unreleased:
+`--check` reports missing requirements and exits, and `--uninstall` also stops
+and removes the user service (your config is kept).
+
+### Install from a wheel (unreleased)
+
+`uv build` produces a wheel and an sdist in `dist/`. Both install the
+`t3-fleet-dashboard` backend and a `t3-fleet-window` command:
+
+```sh
+uv build
+uv tool install dist/t3_fleet_dashboard-*.whl    # or: pipx install dist/...
+t3-fleet-dashboard --host 127.0.0.1 --port 8787 &
+t3-fleet-window
+```
+
+PyGObject is not a wheel dependency: it comes from the distribution. When the
+tool's own Python cannot import GTK 4 and libadwaita, `t3-fleet-window`
+re-runs the window with `/usr/bin/python3` (or `T3_FLEET_GTK_PYTHON`). The
+wheel does not add a desktop entry; use `install.sh` for that. No AppImage or
+Flatpak is built.
+
+### Run from a checkout
+
+
 
 ```sh
 uv sync
