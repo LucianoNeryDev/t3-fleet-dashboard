@@ -63,6 +63,10 @@ threads/subagents, keeps a 15-minute in-memory history and serves the compact
 snapshot API. The GTK window polls it off the main thread and updates widgets in
 place; it requests only the selected host’s history/processes where possible.
 
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the collector stream, the
+API, the security model, measured collector cost and the supported
+configurations.
+
 ## Requirements
 
 - Linux with `/proc` and Python 3.11+ for collectors and backend.
