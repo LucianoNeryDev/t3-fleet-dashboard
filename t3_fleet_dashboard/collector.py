@@ -12,6 +12,7 @@ Stdlib only: reads /proc, statvfs and the local T3 SQLite state read-only.
 from __future__ import annotations
 
 import argparse
+import functools
 import glob
 import json
 import os
@@ -89,6 +90,98 @@ def _read_bytes(path: str | Path) -> bytes:
         return Path(path).read_bytes()
     except OSError:
         return b""
+
+
+# ---------- Secret redaction (runs on the collected host, before anything is sent) ----------
+
+REDACTED = "[redacted]"
+# Name segments (split on - and _) that mark a flag, variable or query parameter as secret.
+SECRET_NAME_PARTS = {
+    "token",
+    "tokens",
+    "secret",
+    "secrets",
+    "password",
+    "passwd",
+    "passphrase",
+    "pass",
+    "pwd",
+    "apikey",
+    "key",
+    "auth",
+    "authorization",
+    "credential",
+    "credentials",
+    "cookie",
+    "bearer",
+    "signature",
+}
+SECRET_VALUE_PATTERNS = (
+    re.compile(r"\b(?:sk|pk|rk)-(?:[A-Za-z0-9]+-)*[A-Za-z0-9_]{16,}"),  # OpenAI/Anthropic/Stripe style
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),  # GitHub tokens
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"),  # GitLab
+    re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),  # Slack
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key id
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}"),  # Google API key
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),  # JWT
+)
+URL_USERINFO = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]*):[^/\s@]+@")
+AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic|token)(\s+|=)[A-Za-z0-9._~+/=-]{6,}")
+ASSIGNMENT = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_.-]*)(=|:\s*)(?!//)([^\s&;,'\"]+)")
+
+
+def _secret_name(name: str) -> bool:
+    parts = re.split(r"[-_.]+", name.strip("-").lower())
+    return any(part in SECRET_NAME_PARTS or part.endswith(("token", "secret", "password")) for part in parts)
+
+
+def redact_text(text: str) -> str:
+    """Mask credentials in free text: known token shapes, URL passwords, `Bearer x`, `NAME=secret`."""
+    if not text:
+        return text
+    text = URL_USERINFO.sub(lambda m: f"{m.group(1)}:{REDACTED}@", text)
+    text = AUTH_SCHEME.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", text)
+    text = ASSIGNMENT.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}" if _secret_name(m.group(1)) else m.group(0),
+        text,
+    )
+    for pattern in SECRET_VALUE_PATTERNS:
+        text = pattern.sub(REDACTED, text)
+    return text
+
+
+def redact_argv(argv: list[str]) -> list[str]:
+    """Mask secret values in a process argv.
+
+    `--api-key VALUE` masks the next argument; `--api-key=VALUE`, `TOKEN=VALUE` and
+    known token shapes are masked inside the argument itself.
+    """
+    out: list[str] = []
+    mask_next = False
+    for arg in argv:
+        if mask_next and arg and not arg.startswith("-"):
+            out.append(REDACTED)
+            mask_next = False
+            continue
+        mask_next = False
+        if arg.startswith("-") and "=" not in arg and _secret_name(arg):
+            mask_next = True
+            out.append(arg)
+            continue
+        out.append(redact_text(arg))
+    return out
+
+
+@functools.lru_cache(maxsize=4096)
+def process_cmdline(raw: bytes) -> str:
+    """Readable, redacted command line from /proc/<pid>/cmdline.
+
+    Cached by the raw bytes: command lines rarely change between samples, and
+    redacting every process every second would cost tens of milliseconds.
+    """
+    argv = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+    return " ".join(redact_argv(argv)).strip()
 
 
 # ---------- Provider limits and token usage (T3 read-only caches and logs) ----------
@@ -1502,8 +1595,7 @@ class Collector:
                 rss_pages = int(rest[21])
             except (ValueError, IndexError):
                 continue
-            raw_cmd = _read_bytes(f"{base}/cmdline")
-            cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+            cmdline = process_cmdline(_read_bytes(f"{base}/cmdline"))
             exe = ""
             try:
                 exe = os.readlink(f"{base}/exe")
@@ -1738,7 +1830,7 @@ class Collector:
                 payload = {}
             prompt = payload.get("prompt")
             if isinstance(prompt, str):
-                prompt = prompt.strip().replace("\n", " ")[:180]
+                prompt = redact_text(prompt.strip().replace("\n", " "))[:180]
             out.append(
                 {
                     "subagent_id": row["subagent_id"],

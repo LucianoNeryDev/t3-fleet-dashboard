@@ -271,6 +271,13 @@ the fingerprint does the same. Per-host options (unreleased):
 - Provider limits are only as fresh as T3's last provider event or quota-source
   poll; the dashboard never calls provider APIs itself. A rejected window stays
   marked until its reset time passes, even if T3 has not emitted a newer sample.
+- **Command lines are redacted on the collected host** (unreleased) before they
+  are sent: values of flags such as `--api-key`/`--token`/`--password`,
+  `NAME=value` pairs whose name contains `token`, `secret`, `password`, `key`
+  or `auth`, URL passwords, `Bearer` values and common token shapes (`sk-…`,
+  `ghp_…`, `AKIA…`, JWTs) become `[redacted]`. Subagent prompt previews get the
+  same treatment. This is pattern-based and cannot recognise every secret: an
+  unlabelled secret passed as a bare positional argument is still shown.
 - **Not a security boundary**: the local API and window expose process command
   lines and paths. Keep them on a trusted machine and do not expose the backend
   to untrusted networks.

@@ -23,6 +23,9 @@ All notable changes to this project are documented here. The format follows
 - The config is validated before any collector starts: host ids, SSH host
   names, users, ports and intervals with unexpected values are rejected, and
   the SSH destination follows `--` so it can never be parsed as an option.
+- Process command lines and subagent prompt previews are redacted by the
+  collector before they leave the host: secret-named flags and variables, URL
+  passwords, `Bearer` values and common token shapes become `[redacted]`.
 
 ### Fixed
 
