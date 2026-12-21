@@ -6,23 +6,32 @@ on:
   pull_request:
     branches: [dev, master]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: docker
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: https://code.forgejo.org/actions/checkout@v4
+        uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl python3 python3-venv python3-gi python3-gi-cairo \
-            gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth libglib2.0-0
-          curl -fsSL --retry 3 --retry-delay 3 \
-            https://github.com/astral-sh/uv/releases/download/0.12.13/uv-x86_64-unknown-linux-gnu.tar.gz \
-            | tar -xz --strip-components=1 -C /usr/local/bin uv-x86_64-unknown-linux-gnu/uv
+            gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth libglib2.0-0 \
+            openssh-client openssh-server
+          mkdir -p /run/sshd
+          curl -fsSL --retry 3 --retry-delay 3 -o /tmp/uv.tar.gz \
+            https://github.com/astral-sh/uv/releases/download/0.12.13/uv-x86_64-unknown-linux-gnu.tar.gz
+          echo "745765a3b6e360ad76743599ae5c42e9278c7edf8bbff9fc76d05bf2623a04dd  /tmp/uv.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/uv.tar.gz --strip-components=1 -C /usr/local/bin \
+            uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx
 
       - name: Sync Python environment
         run: uv sync --frozen --python /usr/bin/python3
@@ -34,4 +43,9 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Tests and GTK smoke
-        run: uv run pytest -q
+        run: uv run pytest -q -rs
+
+      - name: Build and check distributions
+        run: |
+          uv build
+          uv run twine check --strict dist/*
