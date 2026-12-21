@@ -97,7 +97,7 @@ def _summary_entry() -> dict:
                 {
                     "day": "2026-12-15",
                     "provider": "claude",
-                    "model": "claude-opus-5-5",
+                    "model": "claude-opus-5-6",
                     "totals": {
                         "uncachedInputTokens": 100,
                         "cachedInputTokens": 1000,
@@ -112,7 +112,7 @@ def _summary_entry() -> dict:
                 {
                     "day": "2026-12-16",
                     "provider": "claude",
-                    "model": "claude-sonnet-5-5",
+                    "model": "claude-sonnet-5-6",
                     "totals": {
                         "uncachedInputTokens": 10,
                         "cachedInputTokens": 200,
@@ -351,7 +351,7 @@ def test_read_token_usage_aggregates_providers_and_totals(tmp_path):
     assert claude["range"]["cached_input_tokens"] == 1200
     assert claude["range"]["output_tokens"] == 25
     assert claude["range"]["reasoning_tokens"] == 1
-    assert [model["model"] for model in claude["models"]] == ["claude-opus-5-5", "claude-sonnet-5-5"]
+    assert [model["model"] for model in claude["models"]] == ["claude-opus-5-6", "claude-sonnet-5-6"]
 
     codex = usage["providers"][1]
     assert codex["today"]["total_tokens"] == 340
